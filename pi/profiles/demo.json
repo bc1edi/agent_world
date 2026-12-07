@@ -1,0 +1,34 @@
+{
+  "name": "demo",
+  "host": "127.0.0.1",
+  "port": 9998,
+  "allowed_senders": [
+    "127.0.0.1"
+  ],
+  "protagonist": {
+    "name": "edi.md",
+    "sprites": "edi"
+  },
+  "root_label": "disk",
+  "idle": {
+    "project": "disk",
+    "activity": "no active session"
+  },
+  "helpers": true,
+  "cast": {
+    "sprites": "cast",
+    "speed": 95,
+    "long_task_seconds": 20,
+    "web": "alien",
+    "long": "dinosaur",
+    "by_kind": {
+      "Explore": "bird",
+      "Plan": "robot",
+      "general-purpose": "person",
+      "other": "animal"
+    }
+  },
+  "signals": true,
+  "language": "en",
+  "changes": true
+}

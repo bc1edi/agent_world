@@ -1,0 +1,36 @@
+{
+  "name": "claude",
+  "host": "raspberrypi.local",
+  "port": 9999,
+  "allowed_senders": [
+    "127.0.0.1",
+    "192.168.1.10"
+  ],
+  "ssh": "pi@raspberrypi.local",
+  "language": "en",
+  "protagonist": {
+    "name": "edi.md",
+    "sprites": "edi"
+  },
+  "root_label": "home",
+  "idle": {
+    "project": "home",
+    "activity": "no active session"
+  },
+  "helpers": true,
+  "signals": true,
+  "changes": true,
+  "cast": {
+    "sprites": "cast",
+    "speed": 95,
+    "long_task_seconds": 90,
+    "web": "alien",
+    "long": "dinosaur",
+    "by_kind": {
+      "Explore": "bird",
+      "Plan": "robot",
+      "general-purpose": "person",
+      "other": "animal"
+    }
+  }
+}
