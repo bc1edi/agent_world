@@ -19,7 +19,7 @@ SITE = Path(os.environ.get("EDIMD_SITE", Path.home() / "Scrivania/FAKTOTUM_proje
 def render_live_screen(out_path):
     """Genera un vero fotogramma 480x320 dal motore di pi/world.py con stanza, ologramma, creature solide e coriandoli."""
     os.environ.update({
-        "AGENT_WORLD_PROFILE": "demo",
+        "AGENT_WORLD_PROFILE": "claude",
         "AGENT_WORLD_THEME": "light",
         "AGENT_WORLD_WEATHER": "clear",
         "AGENT_WORLD_MAP": "/nonexistent/map.json",
@@ -32,6 +32,7 @@ def render_live_screen(out_path):
     time.time = lambda: sim[0]
     try:
         import world  # noqa: E402
+        world.UI = world.UI_TEXTS["en"]
 
         streets = [
             {

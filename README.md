@@ -11,9 +11,6 @@ commit lands, you see it happen in the room.
 It runs on a Raspberry Pi with a small SPI display, next to the computer where the agents work.
 Nothing in it calls an AI model: it only listens to events the agent already produces.
 
-[Watch the teaser](clips/agent-world-teaser.mp4): one Opus main agent and five sub agents build a
-small project, recorded through the hooks and replayed inside the game.
-
 ## How it works
 
 ```
@@ -57,7 +54,7 @@ down the street. The sky follows the real sunrise and sunset, and the weather co
 - A 480×320 display exposed as a framebuffer. I use a 3.5" ILI9486 SPI screen on `/dev/fb1`.
   Other sizes need changes in `pi/world.py`.
 - On the computer: Python 3, Claude Code, and SSH access to the Pi with a key.
-- Optional, for the tools that make videos: ffmpeg, and Playwright for the cover.
+- Optional, for offline preview videos and the GitHub cover: ffmpeg, and Playwright for the cover.
 
 ## Install
 
@@ -147,23 +144,6 @@ Everything personal lives in a profile, so you can copy `pi/profiles/claude.json
 
 The engine works with any agent that can run a command on its events: write an adapter that
 builds a neutral event and calls `publish()` in `hooks/world_common.py`.
-
-## The teaser pipeline
-
-The teaser was not screen-recorded. A real session worked in a throwaway disk while its messages
-were logged, then the video was rebuilt from the log, frame by frame, with the same engine:
-
-```bash
-AGENT_WORLD_ROOT=~/demo-world AGENT_WORLD_PROFILE=demo python3 tools/record_events.py events.jsonl stop &
-# … run the Claude Code session inside ~/demo-world, then: touch stop
-python3 tools/teaser_agents.py ~/.claude/projects/<session>.jsonl events.agents.json
-python3 tools/render_teaser.py events.jsonl teaser.mp4
-```
-
-`teaser_agents.py` reads the session transcripts for the model and the order of every sub agent,
-so the cards in the video show what really happened. `render_teaser.py` and `make_cover.py` use
-the fonts and pixel art of the [edi.md](https://edi.md) site; point `EDIMD_SITE` at your own brand
-folder to restyle them. `clips/` holds the teaser, its cover and the log it was made from.
 
 ## Testing without the screen
 
