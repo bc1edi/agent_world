@@ -1,0 +1,8 @@
+[Unit]
+Description=Agent World: map the home folder and send it to the Raspberry Pi
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=/usr/bin/python3 -I @REPO@/pc/cartographer.py --send

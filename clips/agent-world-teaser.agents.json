@@ -1,0 +1,37 @@
+{
+  "lead": {
+    "name": "edi.md",
+    "model": "Claude Opus 5.5",
+    "goal": "Build the agent_world project: files, tests, commit and push"
+  },
+  "a1f36cdfe641": {
+    "role": "Planner",
+    "model": "Opus 5.5",
+    "order": "Propose shot plan",
+    "brief": "Read scenes/storyboard.md, then README.md, then propose a three-line shot plan. Do not write files."
+  },
+  "a51c7f2d0b92": {
+    "role": "Coder",
+    "model": "Haiku 5.5",
+    "order": "Write replay script",
+    "brief": "Read recorder/record.py. Write recorder/replay.py (about 12 lines, replays the log in order). Then Read it back."
+  },
+  "a8505ff938a4": {
+    "role": "Explorer",
+    "model": "Opus 5.5",
+    "order": "Summarize project files",
+    "brief": "Read README.md, then recorder/record.py, then assets/palette.txt, one at a time, and summarize in two lines."
+  },
+  "a89342fd175d": {
+    "role": "Builder",
+    "model": "Haiku 5.5",
+    "order": "Write frame list",
+    "brief": "Read assets/palette.txt. Wait, then Read scenes/storyboard.md. Wait, then write assets/frames.txt listing 5 frame names."
+  },
+  "a8e71eaa5c6e": {
+    "role": "Researcher",
+    "model": "Haiku 5.5",
+    "order": "Research frame rate notes",
+    "brief": "Use WebSearch once for 'pixel art animation frame rate', then write two lines of notes to scenes/research.md ."
+  }
+}

@@ -1,0 +1,14 @@
+__pycache__/
+*.pyc
+*.tmp
+
+# Personal data: never published
+pc/map.json
+pc/privacy.json
+pi/map.json
+pi/location.json
+pi/profiles/*.local.json
+PROMPT-*.md
+
+# Third-party source pack (the CC0 pieces in use live in pi/scenery/warped)
+assets/

@@ -1,0 +1,12 @@
+{
+  "_note": "hidden_names: folders shown as 'private' with nothing inside. vault_names: folders shown as a locked safe. skipped_names: folders that never appear.",
+  "hidden_names": [
+    "Clients"
+  ],
+  "vault_names": [
+    "Wallets"
+  ],
+  "skipped_names": [
+    "snap"
+  ]
+}
