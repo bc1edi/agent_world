@@ -1,6 +1,6 @@
 # agent world
 
-![How agents built this reel](clips/agent-world-cover-en.png)
+![agent world — a tiny pixel-art city on your desk](clips/github-cover.png)
 
 agent world turns the work of your coding agents into a tiny pixel-art city on a 3.5" screen.
 Your home folder is the street. Every folder is a room, every subfolder is a door, and every file
