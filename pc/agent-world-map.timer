@@ -1,0 +1,9 @@
+[Unit]
+Description=Agent World: aggiorna la mappa ogni 30 minuti
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=30min
+
+[Install]
+WantedBy=timers.target
