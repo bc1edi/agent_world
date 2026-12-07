@@ -1,4 +1,5 @@
 import math
+import time
 import zlib
 from dataclasses import dataclass
 from pathlib import Path
@@ -6,7 +7,17 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageOps
 
+from agents import agent_spec
 from materialize import GONE_SECONDS, HOLOGRAM_SECONDS, burn, hologram
+
+SPECIES_SPARK_COLORS = {
+    "bird": (110, 220, 245),
+    "robot": (124, 92, 250),
+    "alien": (44, 201, 126),
+    "dinosaur": (255, 200, 0),
+    "person": (245, 78, 0),
+    "animal": (255, 140, 80),
+}
 
 FRAME_COUNT = 8
 SPAWN_OFFSET = 70
@@ -103,7 +114,7 @@ class Cast:
                 return place.lot_x(name)
         return None if place.wraps else self.exit_x
 
-    def update(self, session_id, helpers, avatar, place, now, dt):
+    def update(self, session_id, helpers, avatar, place, now, dt, on_spawn=None):
         live_keys = set()
         for helper in helpers:
             key = (session_id, helper.helper_id)
@@ -116,6 +127,9 @@ class Cast:
                 creature = Creature(key, species, avatar.street, avatar.x + SPAWN_OFFSET * avatar.facing, avatar.facing,
                                     slot=len(self.creatures))
                 self.creatures[key] = creature
+                if on_spawn is not None:
+                    color = SPECIES_SPARK_COLORS.get(species, (110, 220, 245))
+                    on_spawn(avatar.x, creature.x, self.ground_y, color)
             self._advance(creature, helper, avatar, place, now, dt)
         for key in [key for key in self.creatures if key not in live_keys]:
             del self.creatures[key]
@@ -228,9 +242,10 @@ def recolor_jacket(image, target_hue):
 class Passers:
     """Altre sessioni reali che lavorano nella stessa strada di chi si guarda: nessun passante inventato."""
 
-    def __init__(self, sprites, ground_y):
+    def __init__(self, sprites, ground_y, agent_bank=None):
         self.sprites = sprites
         self.ground_y = ground_y
+        self.agent_bank = agent_bank
         self.variants = {}
         self.present = {}
         self.leaving = {}
@@ -244,8 +259,11 @@ class Passers:
             self.variants[key] = (walk, stand)
         return self.variants[key]
 
-    def entries(self, others, focus, now):
-        if not self.sprites.has("person"):
+    def entries(self, others, focus, now=None):
+        if now is None:
+            now = time.time()
+        has_person = self.sprites is not None and self.sprites.has("person")
+        if self.agent_bank is None and not has_person:
             return []
         found, here = [], {}
         for other in others:
@@ -254,28 +272,51 @@ class Passers:
                 continue
             variant = zlib.crc32(other.session_id.encode()) % len(PASSER_TARGET_HUES)
             facing = 1 if avatar.facing > 0 else -1
-            here[other.session_id] = (avatar.street, avatar.x, facing, variant)
+            other_agent = getattr(other, "agent", "") or ""
+            other_model = getattr(other, "model", "") or ""
+            if not (self.agent_bank is not None and other_agent) and not has_person:
+                continue
+            here[other.session_id] = (avatar.street, avatar.x, facing, variant, other_agent, other_model)
             self.leaving.pop(other.session_id, None)
             age = now - other.born_at
             transform = (lambda sprite, age=age: hologram(sprite, age)) if age < HOLOGRAM_SECONDS else None
-            found.append(self._entry(other.session_id, avatar.x, avatar.moving, facing, avatar.walk_phase, variant, transform))
+            found.append(self._entry(other.session_id, avatar.x, avatar.moving, facing, avatar.walk_phase, variant,
+                                     transform, agent=other_agent, model=other_model))
         working = {other.session_id for other in others if other.state in PASSER_STATES} | {focus_id for focus_id in here}
         for session_id, where in self.present.items():
             if session_id not in here and session_id not in working and where[0] == focus.street:
                 self.leaving[session_id] = (now, where)
         self.present = here
-        for session_id, (since, (street, x, facing, variant)) in list(self.leaving.items()):
+        for session_id, (since, where) in list(self.leaving.items()):
+            street, x, facing, variant, other_agent, other_model = where
             if now - since >= GONE_SECONDS or street != focus.street:
                 del self.leaving[session_id]
                 continue
             found.append(self._entry(session_id, x, False, facing, 0.0, variant,
-                                     lambda sprite, age=now - since: burn(sprite, age)))
+                                     lambda sprite, age=now - since: burn(sprite, age),
+                                     agent=other_agent, model=other_model, show_tag=False))
         return found
 
-    def _entry(self, session_id, x, moving, facing, phase, variant, transform):
+    def _entry(self, session_id, x, moving, facing, phase, variant, transform, agent="", model="", show_tag=True):
+        if self.agent_bank is not None and agent:
+            bank_sprites = self.agent_bank.get(agent)
+            spec = agent_spec(agent)
+            return Entry(
+                ("passer", session_id), x, moving, facing, phase,
+                bank_sprites["stand_right"].width, 6,
+                lambda side, s=bank_sprites: s["walk_right" if side > 0 else "walk_left"],
+                lambda side, s=bank_sprites: s["stand_right" if side > 0 else "stand_left"],
+                transform,
+                agent=agent if show_tag else "",
+                model=model if show_tag else "",
+                tag_color=spec["color"],
+            )
         return Entry(("passer", session_id), x, moving, facing, phase, self.sprites.stand[("person", 1)].width, 5,
                      lambda side, v=variant: self._frames(v, side)[0], lambda side, v=variant: self._frames(v, side)[1],
-                     transform)
+                     transform,
+                     agent=agent if show_tag else "",
+                     model=model if show_tag else "",
+                     tag_color=agent_spec(agent)["color"] if agent else None)
 
 
 @dataclass
@@ -290,6 +331,9 @@ class Entry:
     walk: object
     stand: object
     transform: object = None
+    agent: str = ""
+    model: str = ""
+    tag_color: tuple = None
 
 
 class Crowd:
@@ -325,7 +369,7 @@ class Crowd:
                 previous_edge, previous_width = position, entry.width
         return targets
 
-    def draw(self, view, draw, entries, anchor, anchor_width, place, camera_left, screen_x, shadow_color, dt):
+    def draw(self, view, draw, entries, anchor, anchor_width, place, camera_left, screen_x, shadow_color, dt, tag_drawer=None):
         if not entries:
             return
         relative = {}
@@ -349,7 +393,11 @@ class Crowd:
                 facing, moving = (1 if step > 0 else -1), True
                 self.phase[entry.key] = self.phase.get(entry.key, 0.0) + abs(step) * 0.14
                 phase = self.phase[entry.key]
-            sprite = entry.walk(facing)[int(phase) % FRAME_COUNT] if moving else entry.stand(facing)
+            if moving:
+                walk_frames = entry.walk(facing)
+                sprite = walk_frames[int(phase) % len(walk_frames)]
+            else:
+                sprite = entry.stand(facing)
             if entry.transform:
                 sprite = entry.transform(sprite)
             x = screen_x(place, entry.x + current, camera_left)
@@ -358,4 +406,7 @@ class Crowd:
             baseline = self.ground_y + entry.baseline
             half = sprite.width * 0.4
             draw.ellipse([x - half, baseline - 4, x + half, baseline + 4], fill=shadow_color)
-            view.paste(sprite, (int(x - sprite.width / 2), baseline - sprite.height), sprite)
+            top = baseline - sprite.height
+            view.paste(sprite, (int(x - sprite.width / 2), top), sprite)
+            if entry.agent and tag_drawer is not None:
+                tag_drawer(draw, x, top, entry.agent, entry.model)

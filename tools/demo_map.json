@@ -1,0 +1,258 @@
+{
+  "generated": 1765120000,
+  "seconds": 0.4,
+  "streets": [
+    {
+      "n": "agent-world",
+      "k": "project",
+      "f": 3,
+      "d": 4,
+      "m": 1765119900,
+      "x": [
+        ["README.md", "doc"],
+        ["VERSION", "data"],
+        ["CHANGELOG.md", "doc"]
+      ],
+      "c": [
+        {
+          "n": "pi",
+          "k": "folder",
+          "f": 2,
+          "m": 1765119800,
+          "x": [
+            ["world.py", "code"],
+            ["rooms.py", "code"],
+            ["transitions.py", "code"],
+            ["agents.py", "code"],
+            ["citymap.py", "code"],
+            ["hud.py", "code"]
+          ],
+          "c": [
+            {
+              "n": "profiles",
+              "k": "folder",
+              "f": 1,
+              "m": 1765119700,
+              "x": [
+                ["multi.json", "data"],
+                ["claude.json", "data"]
+              ],
+              "c": []
+            }
+          ]
+        },
+        {
+          "n": "adapters",
+          "k": "folder",
+          "f": 2,
+          "m": 1765119750,
+          "x": [
+            ["claude.py", "code"],
+            ["gemini.py", "code"],
+            ["codex.py", "code"],
+            ["local_proxy.py", "code"]
+          ],
+          "c": []
+        },
+        {
+          "n": "tests",
+          "k": "folder",
+          "f": 1,
+          "m": 1765119600,
+          "x": [
+            ["test_v01_suite.py", "code"],
+            ["test_privacy.py", "code"],
+            ["test_adapters.py", "code"]
+          ],
+          "c": []
+        },
+        {
+          "n": "docs",
+          "k": "folder",
+          "f": 1,
+          "m": 1765119500,
+          "x": [
+            ["ARCHITECTURE.md", "doc"],
+            ["TUTORIAL_SCRIPT.md", "doc"]
+          ],
+          "c": []
+        },
+        {
+          "n": "assets",
+          "k": "folder",
+          "t": "gallery",
+          "f": 2,
+          "m": 1765119400,
+          "x": [
+            ["hero-sheet.png", "image"],
+            ["city-palette.png", "image"],
+            ["door-icons.svg", "image"]
+          ],
+          "c": []
+        },
+        {
+          "n": "node_modules",
+          "k": "warehouse",
+          "f": 2,
+          "m": 1764000000,
+          "x": [
+            ["bundle.tar.gz", "archive"],
+            ["deps.lock", "data"]
+          ],
+          "c": []
+        }
+      ]
+    },
+    {
+      "n": "gallery",
+      "k": "folder",
+      "t": "gallery",
+      "f": 2,
+      "m": 1765118000,
+      "x": [
+        ["poster-01.png", "image"],
+        ["cover-art.webp", "image"],
+        ["mockup.svg", "image"],
+        ["palette.png", "image"]
+      ],
+      "c": []
+    },
+    {
+      "n": "cinema",
+      "k": "folder",
+      "t": "cinema",
+      "f": 3,
+      "m": 1765117000,
+      "x": [
+        ["teaser-v01.mp4", "video"],
+        ["tutorial-cut.mkv", "video"],
+        ["broll-city.mov", "video"]
+      ],
+      "c": []
+    },
+    {
+      "n": "library",
+      "k": "folder",
+      "t": "library",
+      "f": 2,
+      "m": 1765110000,
+      "x": [
+        ["design-doc.md", "doc"],
+        ["handbook.pdf", "doc"],
+        ["notes.txt", "doc"],
+        ["roadmap.md", "doc"]
+      ],
+      "c": []
+    },
+    {
+      "n": "music",
+      "k": "folder",
+      "t": "music",
+      "f": 2,
+      "m": 1765115000,
+      "x": [
+        ["synthwave-loop.wav", "audio"],
+        ["chiptune-intro.mp3", "audio"],
+        ["sfx-door.ogg", "audio"]
+      ],
+      "c": []
+    },
+    {
+      "n": "Downloads",
+      "k": "folder",
+      "t": "market",
+      "f": 2,
+      "m": 1765100000,
+      "x": [
+        ["sprites-pack.zip", "archive"],
+        ["firmware.img.xz", "archive"],
+        ["release.tar.gz", "archive"]
+      ],
+      "c": []
+    },
+    {
+      "n": "studio-3d",
+      "k": "folder",
+      "t": "studio",
+      "f": 3,
+      "m": 1765116000,
+      "x": [
+        ["enclosure.blend", "studio"],
+        ["pi-case.stl", "studio"],
+        ["scene.glb", "studio"]
+      ],
+      "c": []
+    },
+    {
+      "n": "vault",
+      "k": "vault",
+      "f": 1,
+      "m": 1765000000,
+      "x": [
+        ["file protetto", "vault"]
+      ],
+      "c": []
+    },
+    {
+      "n": "workspace",
+      "k": "folder",
+      "f": 2,
+      "m": 1765112000,
+      "x": [
+        ["scratch.py", "code"],
+        ["todo.md", "doc"],
+        ["config.toml", "data"]
+      ],
+      "c": [
+        {
+          "n": "deep-lab",
+          "k": "folder",
+          "f": 1,
+          "m": 1765111000,
+          "c": [
+            {
+              "n": "level-3",
+              "k": "folder",
+              "f": 1,
+              "m": 1765110500,
+              "c": [
+                {
+                  "n": "attic",
+                  "k": "folder",
+                  "f": 1,
+                  "m": 1765110000,
+                  "x": [
+                    ["experiment.py", "code"],
+                    ["metrics.json", "data"]
+                  ],
+                  "c": []
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    },
+    {
+      "n": "archive-2024",
+      "k": "folder",
+      "f": 1,
+      "m": 1710000000,
+      "x": [
+        ["old-notes.md", "doc"]
+      ],
+      "c": []
+    },
+    {
+      "n": "legacy-app",
+      "k": "project",
+      "f": 2,
+      "d": 0,
+      "m": 1720000000,
+      "x": [
+        ["main.py", "code"]
+      ],
+      "c": []
+    }
+  ]
+}

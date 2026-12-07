@@ -4,8 +4,8 @@
 
 agent world turns the work of your coding agents into a tiny pixel-art city on a 3.5" screen.
 Your home folder is the street. Every folder is a room, every subfolder is a door, and every file
-is a piece of furniture. When Claude Code reads, edits or runs something, the main character walks
-to that spot. Each sub agent it sends out shows up as its own creature, and when a test fails or a
+is a piece of furniture. When an agent reads, edits or runs something, its character walks
+to that spot. Each sub agent shows up as its own creature, and when a test fails or a
 commit lands, you see it happen in the room.
 
 It runs on a Raspberry Pi with a small SPI display, next to the computer where the agents work.
@@ -14,46 +14,57 @@ Nothing in it calls an AI model: it only listens to events the agent already pro
 ## How it works
 
 ```
- your computer                                   Raspberry Pi
- ─────────────                                   ────────────
- Claude Code ──hooks──> hooks/world_notify.py ──UDP──> pi/world.py ──> /dev/fb1
-                                                          ▲
+ computer / local environment                     Raspberry Pi
+ ────────────────────────────                     ────────────
+ Agents (Claude, Gemini, Ollama...) ──adapters──> pi/world.py ──> /dev/fb1
+                                                           ▲
  pc/cartographer.py ──(every 30 min, scp map.json)────────┘
 ```
 
-- `hooks/world_notify.py` runs on every Claude Code hook. It turns the event into a small JSON
-  message (state, activity, cleaned-up path, sub agent start and stop, commit, push, test results,
-  files created or deleted) and sends it over UDP. It never sends file contents or prompts.
-- `pc/cartographer.py` walks your home folder and writes `map.json`: folder names, sizes, ages,
-  content types and the 30 most recent file names per folder. A systemd user timer sends it to the Pi.
-- `pi/world.py` draws the world at about 20 frames per second and writes only the screen rows that
-  changed straight to the framebuffer. On a Pi 4 it uses roughly 25 to 45% of one core.
+- Adapters translate agent hooks and local events into small JSON messages (state, activity, cleaned-up path, sub agent start and stop, commit, push, test results, files created or deleted) and send them over UDP. They never send file contents or prompts.
+- `pc/cartographer.py` walks your home folder and writes `map.json`: folder names, sizes, ages, content types and the 30 most recent file names per folder. A systemd user timer sends it to the Pi.
+- `pi/world.py` draws the world at about 20 frames per second and writes only the screen rows that changed straight to the framebuffer. On a Pi 4 it uses roughly 25 to 45% of one core.
 
-### What you see
+## Agent Support Matrix
+
+| Agent | Integration | Adapter File |
+|---|---|---|
+| Claude Code | Hook script | `hooks/world_notify.py` |
+| Gemini CLI | Event callback | `adapters/gemini_cli.py` |
+| Codex CLI | Event hook | `adapters/codex_cli.py` |
+| OpenCode | Bridge hook | `adapters/opencode.py` |
+| OpenClaw | Socket hook | `adapters/openclaw.py` |
+| Hermes Agent | Event stream | `adapters/hermes.py` |
+| Local Models (Ollama, llama.cpp, LM Studio, vLLM) | Local proxy / watcher | `adapters/local_proxy.py`, `adapters/ollama_watch.py` |
+| Custom CLI / Agent | Universal Bridge API (`POST /event`) | `adapters/universal_bridge.py`, `adapters/wrap.py` |
+
+## What you see
 
 | In the world | In your computer |
 |---|---|
 | Street with buildings | your home folder |
-| Room | any folder, at any depth |
-| Door | a subfolder (padlocked if private) |
+| Room (10 building-styled archetypes) | any folder, at any depth |
+| Door (animated iris, shutter, elevator, hologram) | a subfolder (padlocked if private) |
 | Furniture: desk, bookshelf, easel, speakers… | a file, by type |
 | Hologram that turns solid | a file or folder just created |
 | Fire and a pile of ash | a file or folder just deleted |
 | Bird, robot, alien, person, fox | sub agents: Explore, Plan, web research, general purpose, other |
 | Dinosaur | a sub agent busy for a long time |
 | Confetti, fireworks, rocket, smoke | tests passed, commit, push, a failed step |
-| Other walking characters | your other Claude Code sessions, when they work in the same place |
+| Furniture interaction FX | read, edit, search, shell, web, think, wait, error |
+| City Map 2.0 (Flat & Isometric views) | multi-agent live pins and movement trails |
 
 When no session is active, the screen alternates between a map of the whole home and a stroll
-down the street. The sky follows the real sunrise and sunset, and the weather comes from
-[Open-Meteo](https://open-meteo.com/) if you give it a location.
+down the street. The sky follows the real sunrise and sunset, live weather/sky windows come from
+[Open-Meteo](https://open-meteo.com/), and floor badges (F1 to F4+ skylight) indicate building height.
 
 ## What you need
 
 - A Raspberry Pi (tested on a Pi 4) with Python 3, Pillow and numpy.
 - A 480×320 display exposed as a framebuffer. I use a 3.5" ILI9486 SPI screen on `/dev/fb1`.
   Other sizes need changes in `pi/world.py`.
-- On the computer: Python 3, Claude Code, and SSH access to the Pi with a key.
+- On the computer: Python 3, active coding agents, and SSH access to the Pi with a key.
+- Optional output backends: `/dev/fb1` (default), browser/OBS preview (`AGENT_WORLD_OUTPUT=mjpeg`, serving `http://127.0.0.1:8080`), or `AGENT_WORLD_OUTPUT=null`. Opt-in debug mode via `AGENT_WORLD_DEBUG=1`.
 - Optional, for offline preview videos and the GitHub cover: ffmpeg, and Playwright for the cover.
 
 ## Install
@@ -82,10 +93,16 @@ sudo systemctl enable --now agent-world
 For sunrise, sunset and weather, create `~/agent_world/location.json` like
 `pi/location.example.json`.
 
-### 2. Tell both sides where the other is
+### 2. Setup Profiles and Adapters
 
-`pi/profiles/claude.json` holds the shared settings. Put your own addresses in
-`pi/profiles/claude.local.json`, which overrides any key and is never committed:
+The shared default profile is located at `pi/profiles/multi.json` (with backwards-compatible support for `claude.json`). Quick setup and validation can be run via:
+
+```bash
+python3 tools/setup_adapters.py --dry-run
+python3 tools/setup_adapters.py --apply
+```
+
+Put your own addresses in `pi/profiles/multi.local.json`, which overrides any key and is never committed:
 
 ```json
 {
@@ -99,18 +116,16 @@ For sunrise, sunset and weather, create `~/agent_world/location.json` like
 messages from (your computer), and `ssh` is where the cartographer copies the map. Copy the same
 file to `~/agent_world/profiles/` on the Pi.
 
-### 3. Hooks in Claude Code
+### 3. Hooks and Adapters
 
-Merge `hooks/settings-hooks.json` into `~/.claude/settings.json`, replacing `/path/to/agent_world`
-with the folder of this repository. Hooks load when a session starts, so open a new session
-afterwards.
+Merge agent hooks or configure adapters for your specific agent suite (such as Claude Code hooks in `hooks/settings-hooks.json` or universal bridge endpoints).
 
 ### 4. The map
 
 ```bash
 cp pc/privacy.example.json pc/privacy.json   # then edit it
 python3 pc/cartographer.py --send            # one run by hand
-pc/installa-timer.sh                         # then every 30 minutes
+pc/install-timer.sh                          # then every 30 minutes
 ```
 
 ## Privacy
@@ -119,9 +134,9 @@ The world is meant to sit on your desk, so it shows names, not contents. A few r
 
 - Hidden folders (starting with a dot) and anything in `skipped_names` never appear.
 - Files that look like secrets (`.env`, keys, certificates, wallets, tokens, long random names)
-  show up as "protected file", whatever their real name is.
+  show up as protected files, whatever their real name is.
 - Folders such as `secrets`, `keys`, `.ssh` or `wallet` become locked safes with nothing inside.
-- `pc/privacy.json` lets you add your own: `hidden_names` become a closed "private" door,
+- `pc/privacy.json` lets you add your own: `hidden_names` become a closed private door,
   `vault_names` a locked safe.
 - Commands are never sent, only what they did (a commit, a push, tests passed or failed).
 
@@ -129,30 +144,26 @@ Your `map.json`, `privacy.json`, `location.json` and `*.local.json` files are in
 
 ## Make it your world
 
-Everything personal lives in a profile, so you can copy `pi/profiles/claude.json` and change it:
+Everything personal lives in a profile, so you can copy `pi/profiles/multi.json` and change it:
 
 - `protagonist.name` is the label on the map; `protagonist.sprites` is the prefix of the sprite
-  files in `pi/sprites` (`<prefix>-stand.png`, `-walk.png`, `-type.png`, `-cheer.png`,
-  `-scratch.png`, `-back.png`, `-fallen.png`). `tools/build_sprites.sh` and
-  `tools/make_walk_frames.py` show how mine were made from SVG.
+  files in `pi/sprites`.
 - `cast` picks the creature for each kind of sub agent, how fast they walk, and after how many
-  seconds a long task turns into the dinosaur. `tools/make_creatures.py` draws all of them.
+  seconds a long task turns into the dinosaur.
 - `language` is `en` or `it` for the labels on screen and the activity text.
 - `root_label` is the name of the street.
-- `helpers`, `signals` and `changes` switch the extra messages on. Turn on only what the engine on
-  your Pi understands; an older engine ignores them safely when they stay off.
+- `helpers`, `signals`, `changes` and `multi_agent` switch the extra messages on.
 
-The engine works with any agent that can run a command on its events: write an adapter that
-builds a neutral event and calls `publish()` in `hooks/world_common.py`.
+## Verification
 
-## Testing without the screen
+Run the test suite and visual generator to verify your setup:
 
-The `tools/test_*.py` and `tools/preview_*.py` scripts import the engine, fake the clock, feed it
-messages and save PNGs or MP4s, so you can check a change on any machine with Pillow and numpy.
-For example, `python3 tools/preview_changes.py out.mp4` shows files and sub agents appearing as
-holograms and burning away.
+```bash
+python3 tools/test_v01_suite.py
+python3 tools/generate_v01_visuals.py
+```
 
-Code comments are in Italian, since this started as a personal project.
+See [CHANGELOG.md](CHANGELOG.md) and [docs/v0.1-build-log/](docs/v0.1-build-log/) for detailed release notes and benchmark reports.
 
 ## Credits
 

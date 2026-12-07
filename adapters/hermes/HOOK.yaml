@@ -1,0 +1,11 @@
+name: agent-world
+version: 0.1.0
+description: Publish Hermes Gateway lifecycle and tool metadata to agent_world via UDP (privacy-filtered, no message content).
+events:
+  - gateway:startup
+  - session:start
+  - command:new
+  - message:received
+  - tool:before
+  - tool:after
+handler: handler.py

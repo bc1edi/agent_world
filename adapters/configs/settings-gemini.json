@@ -1,0 +1,102 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [
+          {
+            "name": "agent-world",
+            "type": "command",
+            "command": "/usr/bin/python3 /path/to/agent_world/adapters/gemini.py",
+            "timeout": 3000
+          }
+        ]
+      }
+    ],
+    "BeforeAgent": [
+      {
+        "hooks": [
+          {
+            "name": "agent-world",
+            "type": "command",
+            "command": "/usr/bin/python3 /path/to/agent_world/adapters/gemini.py",
+            "timeout": 3000
+          }
+        ]
+      }
+    ],
+    "BeforeTool": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "name": "agent-world",
+            "type": "command",
+            "command": "/usr/bin/python3 /path/to/agent_world/adapters/gemini.py",
+            "timeout": 3000
+          }
+        ]
+      }
+    ],
+    "AfterTool": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "name": "agent-world",
+            "type": "command",
+            "command": "/usr/bin/python3 /path/to/agent_world/adapters/gemini.py",
+            "timeout": 3000
+          }
+        ]
+      }
+    ],
+    "AfterAgent": [
+      {
+        "hooks": [
+          {
+            "name": "agent-world",
+            "type": "command",
+            "command": "/usr/bin/python3 /path/to/agent_world/adapters/gemini.py",
+            "timeout": 3000
+          }
+        ]
+      }
+    ],
+    "Notification": [
+      {
+        "hooks": [
+          {
+            "name": "agent-world",
+            "type": "command",
+            "command": "/usr/bin/python3 /path/to/agent_world/adapters/gemini.py",
+            "timeout": 3000
+          }
+        ]
+      }
+    ],
+    "PreCompress": [
+      {
+        "hooks": [
+          {
+            "name": "agent-world",
+            "type": "command",
+            "command": "/usr/bin/python3 /path/to/agent_world/adapters/gemini.py",
+            "timeout": 3000
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "name": "agent-world",
+            "type": "command",
+            "command": "/usr/bin/python3 /path/to/agent_world/adapters/gemini.py",
+            "timeout": 3000
+          }
+        ]
+      }
+    ]
+  }
+}

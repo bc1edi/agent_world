@@ -21,8 +21,8 @@ OUTPUT_PATH = Path(os.environ.get("AGENT_WORLD_MAP_OUT") or Path(__file__).resol
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "hooks"))
 from world_common import load_profile  # noqa: E402
 
-PI_DESTINATION = os.environ.get("AGENT_WORLD_SSH") or load_profile(os.environ.get("AGENT_WORLD_PROFILE", "claude"))["ssh"]
-PI_DESTINATION += ":agent_world/map.json"
+PI_HOST = os.environ.get("AGENT_WORLD_SSH") or load_profile(os.environ.get("AGENT_WORLD_PROFILE", "claude")).get("ssh")
+PI_DESTINATION = f"{PI_HOST}:agent_world/map.json" if PI_HOST else None
 FLOOR_THRESHOLDS = [1_000_000, 50_000_000, 500_000_000, 5_000_000_000]
 CATEGORY_EXTENSIONS = {
     "gallery": {"png", "jpg", "jpeg", "gif", "webp", "bmp", "tif", "tiff", "heic", "psd", "xcf", "kra"},
@@ -176,6 +176,8 @@ def main():
     temporary.replace(OUTPUT_PATH)
     print(f"mappa: {OUTPUT_PATH} ({OUTPUT_PATH.stat().st_size // 1024} KB, {world_map['seconds']} s)")
     if args.send:
+        if PI_DESTINATION is None:
+            raise SystemExit("manca la chiave \"ssh\" nel profilo: non so a quale Pi mandare la mappa")
         subprocess.run(["scp", "-q", "-o", "BatchMode=yes", str(OUTPUT_PATH), PI_DESTINATION], check=True, timeout=30)
         print("inviata alla Raspberry")
 

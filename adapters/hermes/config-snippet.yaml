@@ -1,0 +1,23 @@
+# Ready-to-paste hooks block for ~/.hermes/config.yaml
+# Replace /path/to/raspy with the local path to this repository.
+# Optional: set AGENT_WORLD_PROFILE=multi (default), AGENT_WORLD_HOST, or AGENT_WORLD_PORT.
+
+hooks:
+  session_start:
+    - command: "python3 /path/to/raspy/adapters/hermes/shell_hook.py --event session_start"
+      timeout: 2
+  session_end:
+    - command: "python3 /path/to/raspy/adapters/hermes/shell_hook.py --event session_end"
+      timeout: 2
+  pre_llm_call:
+    - command: "python3 /path/to/raspy/adapters/hermes/shell_hook.py --event pre_llm_call"
+      timeout: 2
+  pre_tool_call:
+    - command: "python3 /path/to/raspy/adapters/hermes/shell_hook.py --event pre_tool_call"
+      timeout: 2
+  post_tool_call:
+    - command: "python3 /path/to/raspy/adapters/hermes/shell_hook.py --event post_tool_call"
+      timeout: 2
+  error:
+    - command: "python3 /path/to/raspy/adapters/hermes/shell_hook.py --event error"
+      timeout: 2

@@ -13,17 +13,27 @@ from pathlib import Path
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw, ImageEnhance, ImageFont, ImageOps
 
+from agents import AgentSpriteBank, agent_spec, draw_agent_tag, normalize_agent
 from cast import Cast, CastSprites, Crowd, Passers
-from effects import draw_effects, live_effects
-from materialize import GONE_SECONDS, HOLOGRAM_SECONDS, burn, hologram
 from citymap import CityMapView, CityStyle
+from effects import draw_effects, live_effects
+from hud import ToastManager, draw_debug_overlay, draw_pro_footer, draw_pro_header, toast_for_signal
+from materialize import GONE_SECONDS, HOLOGRAM_SECONDS, burn, hologram
+from output import FramebufferWriter, create_writer
+from rooms import (FURNITURE, ROOM_FIRST_X, ROOM_HOME_X, ROOM_SLOT, ROOM_THEMES, STAND_BESIDE,
+                   Room, RoomContext, RoomItem, is_file_name, resolve_room_style, scaled)
 from sun import TWILIGHT_STEPS, Sky
+from transitions import (DoorAnimation, MotionJuice, SmoothCamera, TransitionController,
+                         draw_animated_door, step_in_clip)
+from version import PROTOCOL_VERSION, __version__
 from weather import Weather, WeatherFx
 
 WIDTH, HEIGHT = 480, 320
 BASE_DIR = Path(__file__).resolve().parent
 FRAMEBUFFER = os.environ.get("AGENT_WORLD_FB", "/dev/fb1")
-PROFILE_NAME = os.environ.get("AGENT_WORLD_PROFILE", "claude")
+_DEFAULT_PROFILE = "multi" if (BASE_DIR / "profiles" / "multi.json").exists() else "claude"
+PROFILE_NAME = os.environ.get("AGENT_WORLD_PROFILE", _DEFAULT_PROFILE)
+DEBUG_OVERLAY = os.environ.get("AGENT_WORLD_DEBUG", "").strip().lower() in ("1", "true", "yes")
 
 
 def load_profile(folder, name):
@@ -47,7 +57,8 @@ UI_TEXTS = {
     "en": {"idle": "IDLE", "working": "WORKING", "waiting": "WAITING", "done": "DONE", "error": "ERROR",
            "exit": "exit", "inside": "inside", "files": "files"},
 }
-UI = UI_TEXTS[PROFILE.get("language", "it")]
+UI_LANG = PROFILE.get("language", "it")
+UI = UI_TEXTS.get(UI_LANG, UI_TEXTS["it"])
 MAP_PATH = Path(os.environ.get("AGENT_WORLD_MAP", BASE_DIR / "map.json"))
 LOCATION_PATH = Path(os.environ.get("AGENT_WORLD_LOCATION", BASE_DIR / "location.json"))
 
@@ -181,14 +192,6 @@ def fit_text(draw, text, font, max_width):
     return text + "…"
 
 
-def is_file_name(name):
-    return "." in name.strip(".") or name == "file protetto"
-
-
-def scaled(image, factor=PIXEL_SCALE):
-    return image.resize((image.width * factor, image.height * factor), Image.NEAREST)
-
-
 POSE_FRAME_COUNTS = {"type": 4, "scratch": 4, "cheer": 4, "back": 1}
 POSE_FRAMES_PER_SECOND = {"type": 6, "scratch": 4, "cheer": 5, "back": 1}
 CHEER_SECONDS = 4
@@ -221,15 +224,26 @@ def load_sprites():
 
 
 SPRITES = load_sprites()
+AGENT_BANK = AgentSpriteBank(SPRITES)
 CAST_CONFIG = PROFILE.get("cast")
 CAST = None
 if CAST_CONFIG:
     CAST = Cast(CAST_CONFIG, CastSprites(BASE_DIR / "sprites", CAST_CONFIG["sprites"], sorted(set(CAST_CONFIG["by_kind"].values()) | {CAST_CONFIG["web"], CAST_CONFIG["long"]})),
                 GROUND_Y, EXIT_X)
-    PASSERS = Passers(CAST.sprites, GROUND_Y)
+    PASSERS = Passers(CAST.sprites, GROUND_Y, agent_bank=AGENT_BANK)
     CROWD = Crowd(GROUND_Y)
 else:
     PASSERS = CROWD = None
+
+TRANSITIONS = TransitionController()
+DOORS = DoorAnimation()
+CAMERA = SmoothCamera(width=WIDTH)
+JUICE = MotionJuice()
+TOASTS = ToastManager()
+UDP_STATS = {"ok": 0, "drop": 0}
+_PERF = {"fps": float(FRAMES_PER_SECOND), "ms": 0.0}
+_GREETING_COOLDOWNS = {}
+_VIEW_STATE = {"mode": None, "map_submode": None, "focused_id": None, "focused_agent": None, "camera_owner": None}
 
 
 class Scenery:
@@ -805,376 +819,81 @@ def street_at(path):
     return streets[path]
 
 
-ROOM_SLOT = 132
-ROOM_FIRST_X = 214
-STAND_BESIDE = 66
-PENDING_EFFECT_SECONDS = 120
-REPEATED_CHANGE_SECONDS = 15
+WATCH_SECONDS = 4.0
 MAX_CHANGES_PER_MESSAGE = 8
-ROOM_HOME_X = 130
-ROOM_THEMES = {
-    "light": {"wall": (238, 234, 224), "wainscot": (220, 210, 192), "trim": (176, 160, 136), "floor": (196, 160, 118),
-              "plank": (176, 140, 100), "window_sky": (206, 226, 238), "window_city": (170, 186, 204), "lamp_cord": (90, 88, 82)},
-    "dark": {"wall": (34, 30, 54), "wainscot": (26, 22, 42), "trim": (60, 54, 90), "floor": (54, 40, 34),
-             "plank": (42, 30, 26), "window_sky": (24, 30, 70), "window_city": (40, 50, 96), "lamp_cord": (90, 90, 120)},
-}
 ROOM_THEME = ROOM_THEMES["light" if THEME["daylight"] else "dark"]
-OBJECT_COLORS = [ACCENT, MASCOT, NEON_CYAN, WARNING, NEON_MAGENTA, (150, 90, 220), (20, 150, 190)]
 
-
-class FurnitureMaker:
-    def __init__(self):
-        self._cache = {}
-
-    def get(self, category, name):
-        variant = zlib.crc32(name.encode()) % 3
-        key = (category, variant)
-        if key not in self._cache:
-            image = Image.new("RGBA", (44, 56))
-            draw = ImageDraw.Draw(image)
-            painter = getattr(self, "_" + category, self._other)
-            painter(draw, random.Random(f"{category}{variant}"))
-            self._cache[key] = scaled(image)
-        return self._cache[key]
-
-    @staticmethod
-    def _code(draw, rng):
-        draw.rectangle([2, 34, 41, 37], fill=(140, 96, 60))
-        draw.rectangle([4, 38, 6, 55], fill=(110, 74, 46))
-        draw.rectangle([37, 38, 39, 55], fill=(110, 74, 46))
-        draw.rectangle([10, 12, 33, 30], fill=(30, 30, 40))
-        draw.rectangle([12, 14, 31, 28], fill=(16, 22, 34))
-        for row in range(5):
-            width = rng.randint(5, 16)
-            indent = rng.choice([0, 2, 4])
-            draw.rectangle([13 + indent, 15 + row * 3, 13 + indent + width, 16 + row * 3], fill=rng.choice(OBJECT_COLORS))
-        draw.rectangle([20, 30, 23, 33], fill=(30, 30, 40))
-        draw.rectangle([15, 33, 28, 34], fill=(30, 30, 40))
-
-    @staticmethod
-    def _doc(draw, rng):
-        draw.rectangle([4, 2, 39, 55], fill=(120, 84, 52), outline=(84, 56, 32))
-        for shelf_top in (6, 22, 38):
-            x = 7
-            while x < 36:
-                width = rng.randint(2, 4)
-                height = rng.randint(10, 13)
-                draw.rectangle([x, shelf_top + 14 - height, x + width, shelf_top + 13], fill=rng.choice(OBJECT_COLORS))
-                x += width + 1
-            draw.rectangle([5, shelf_top + 14, 38, shelf_top + 15], fill=(84, 56, 32))
-
-    @staticmethod
-    def _image(draw, rng):
-        draw.line([10, 55, 22, 6], fill=(120, 84, 52), width=2)
-        draw.line([34, 55, 22, 6], fill=(120, 84, 52), width=2)
-        draw.rectangle([6, 10, 37, 36], fill=(250, 248, 240), outline=(120, 84, 52))
-        draw.rectangle([9, 13, 34, 33], fill=rng.choice([(206, 226, 238), (255, 241, 230), (210, 250, 230)]))
-        draw.ellipse([22, 15, 30, 23], fill=WARNING)
-        draw.polygon([(9, 33), (18, 20), (26, 33)], fill=rng.choice([MASCOT, (150, 90, 220), ACCENT]))
-        draw.rectangle([4, 36, 39, 38], fill=(120, 84, 52))
-
-    @staticmethod
-    def _audio(draw, rng):
-        for left in (4, 25):
-            draw.rectangle([left, 14, left + 15, 55], fill=(36, 34, 44), outline=(70, 68, 80))
-            draw.ellipse([left + 3, 18, left + 12, 27], fill=(60, 58, 72), outline=NEON_CYAN)
-            draw.ellipse([left + 2, 32, left + 13, 43], fill=(60, 58, 72), outline=NEON_MAGENTA)
-            draw.ellipse([left + 6, 36, left + 9, 39], fill=(20, 20, 26))
-
-    @staticmethod
-    def _video(draw, rng):
-        draw.rectangle([4, 40, 39, 55], fill=(120, 84, 52), outline=(84, 56, 32))
-        draw.rectangle([2, 10, 41, 38], fill=(30, 30, 40))
-        draw.rectangle([4, 12, 39, 36], fill=rng.choice([(40, 90, 140), (90, 40, 110), (30, 110, 90)]))
-        draw.polygon([(18, 18), (18, 30), (28, 24)], fill=PAPER)
-
-    @staticmethod
-    def _archive(draw, rng):
-        for left, top in ((4, 38), (22, 38), (12, 21)):
-            draw.rectangle([left, top, left + 17, top + 16], fill=(176, 126, 70), outline=(120, 84, 44))
-            draw.line([left, top + 5, left + 17, top + 5], fill=(120, 84, 44))
-            draw.rectangle([left + 6, top + 8, left + 11, top + 11], fill=PAPER)
-
-    @staticmethod
-    def _studio(draw, rng):
-        draw.rectangle([12, 34, 31, 55], fill=(220, 218, 210), outline=(150, 148, 140))
-        draw.rectangle([10, 32, 33, 35], fill=(240, 238, 232))
-        front = [(14, 14), (26, 14), (26, 26), (14, 26)]
-        back = [(x + 5, y - 5) for x, y in front]
-        for (x1, y1), (x2, y2) in zip(front, front[1:] + front[:1]):
-            draw.line([x1, y1, x2, y2], fill=MASCOT_SHADE, width=1)
-        for (x1, y1), (x2, y2) in zip(back, back[1:] + back[:1]):
-            draw.line([x1, y1, x2, y2], fill=MASCOT, width=1)
-        for (x1, y1), (x2, y2) in zip(front, back):
-            draw.line([x1, y1, x2, y2], fill=MASCOT, width=1)
-
-    @staticmethod
-    def _data(draw, rng):
-        draw.rectangle([8, 8, 35, 55], fill=(150, 156, 170), outline=(100, 104, 118))
-        for drawer_top in (11, 26, 41):
-            draw.rectangle([10, drawer_top, 33, drawer_top + 12], fill=(170, 176, 190), outline=(110, 114, 128))
-            draw.rectangle([18, drawer_top + 3, 25, drawer_top + 5], fill=rng.choice(OBJECT_COLORS))
-            draw.rectangle([19, drawer_top + 8, 24, drawer_top + 9], fill=(90, 94, 108))
-
-    @staticmethod
-    def _vault(draw, rng):
-        draw.rectangle([6, 22, 37, 55], fill=(60, 64, 80), outline=(40, 42, 54))
-        draw.ellipse([14, 30, 29, 45], fill=(150, 156, 170), outline=(40, 42, 54))
-        draw.line([21, 32, 21, 43], fill=(40, 42, 54))
-        draw.line([16, 37, 27, 37], fill=(40, 42, 54))
-        draw.rectangle([30, 34, 33, 40], fill=WARNING)
-
-    @staticmethod
-    def _other(draw, rng):
-        draw.rectangle([8, 30, 35, 55], fill=(196, 150, 96), outline=(140, 100, 56))
-        draw.line([8, 36, 35, 36], fill=(140, 100, 56))
-        draw.rectangle([18, 30, 25, 40], fill=(220, 190, 140))
-
-
-FURNITURE = FurnitureMaker()
-
-
-@dataclass
-class RoomItem:
-    name: str
-    kind: str
-    category: str = "other"
-    building_type: str = None
-
-
-class Room:
-    """Ogni cartella è una stanza: le sottocartelle sono porte, i file sono oggetti.
-
-    `items` è la fila dei posti: chi nasce va in fondo, chi brucia lascia il posto vuoto, nessuno si sposta.
-    """
-
-    wraps = False
-
-    def __init__(self, path):
-        self.path = path
-        self.hook_files = None
-        self.extra_items = {}
-        self.items = []
-        self.lot_index = {}
-        self.born = {}
-        self.dying = {}
-        self.removed = set()
-        self.ash_x = {}
-        self.changed_at = {}
-        self.version = 0
-        self.drawn_at = 0.0
-        self._effect_sprites = {}
-        self._backdrop_key = None
-        self._backdrop = None
-        self.rebuild_from_map()
-
-    @property
-    def lots(self):
-        return [item for item in self.items if item]
-
-    def rebuild_from_map(self):
-        node = WORLD_MAP.node(self.path)
-        doors = [RoomItem(child["n"], "door", child.get("k", "folder"), child.get("t")) for child in WORLD_MAP.children(self.path)]
-        if self.hook_files is not None:
-            files, more = self.hook_files, 0
-        else:
-            files, more = (node.get("x", []) if node else []), (node.get("xn", 0) if node else 0)
-        wanted = doors + [RoomItem(str(name)[:40], "file", str(category)[:12]) for name, category in files]
-        if more:
-            wanted.append(RoomItem(f"+{more} {UI['files']}", "more", "archive"))
-        wanted = {item.name: item for item in wanted if item.name not in self.removed}
-        for name, item in self.extra_items.items():
-            wanted.setdefault(name, item)
-        slots = []
-        for old in self.items:
-            if old is None:
-                slots.append(None)
-            elif old.name in wanted:
-                slots.append(wanted.pop(old.name))
-            elif old.name in self.dying:
-                slots.append(old)
-        self._set_slots(slots + list(wanted.values()))
-
-    def _set_slots(self, slots):
-        while slots and slots[-1] is None:
-            slots.pop()
-        self.items = slots
-        self.lot_index = {item.name: index for index, item in enumerate(slots) if item}
-        self.version += 1
-
-    def set_files(self, listing):
-        files = [(str(item[0])[:40], str(item[1])[:12]) for item in listing[:24] if isinstance(item, list) and len(item) == 2]
-        if files:
-            self.hook_files = files
-            self.rebuild_from_map()
-
-    def lot_x(self, name):
-        if name not in self.lot_index:
-            if name in self.removed:
-                return self.ash_x.get(name, ROOM_FIRST_X)
-            item = RoomItem(name, "file" if is_file_name(name) else "door", "other")
-            self.removed.discard(name)
-            self.extra_items[name] = item
-            self._set_slots(self.items + [item])
-        return ROOM_FIRST_X + self.lot_index[name] * ROOM_SLOT
-
-    def create(self, name, kind, category, now):
-        """Qualcosa è nato qui: compare come ologramma e poi diventa vero."""
-        self.ash_x.pop(name, None)
-        self.dying.pop(name, None)
-        self.removed.discard(name)
-        self.lot_x(name)
-        item = self.items[self.lot_index[name]]
-        item.kind, item.category = ("door", category) if kind == "folder" else ("file", category)
-        if name not in self.born and now - self.changed_at.get(name, 0.0) > REPEATED_CHANGE_SECONDS:
-            self.born[name] = [now, None]
-        self.changed_at[name] = now
-        self._effect_sprites.pop(name, None)
-        self.version += 1
-
-    def remove(self, name, now):
-        """Qualcosa è stato cancellato: brucia e lascia un mucchio di cenere."""
-        if name in self.lot_index and name not in self.dying:
-            self.born.pop(name, None)
-            self.changed_at.pop(name, None)
-            self.dying[name] = [now, None]
-            self.version += 1
-
-    def _forget(self, name):
-        self.dying.pop(name, None)
-        self.extra_items.pop(name, None)
-        self._effect_sprites.pop(name, None)
-        self.removed.add(name)
-        index = self.lot_index.get(name)
-        if index is not None:
-            self.ash_x[name] = ROOM_FIRST_X + index * ROOM_SLOT
-            slots = list(self.items)
-            slots[index] = None
-            self._set_slots(slots)
-
-    @property
-    def length(self):
-        return max(WIDTH, ROOM_FIRST_X + len(self.items) * ROOM_SLOT + 40)
-
-    def backdrop(self, travel):
-        key = int(travel)
-        if key != self._backdrop_key:
-            self._backdrop_key = key
-            self._backdrop = self._compose(travel)
-        return self._backdrop.copy()
-
-    def _compose(self, camera_left_world):
-        view = Image.new("RGBA", (WIDTH, HEIGHT), ROOM_THEME["wall"] + (255,))
-        draw = ImageDraw.Draw(view)
-        offset = int(camera_left_world)
-        draw.rectangle([0, GROUND_Y - 70, WIDTH, GROUND_Y], fill=ROOM_THEME["wainscot"])
-        draw.rectangle([0, GROUND_Y - 72, WIDTH, GROUND_Y - 70], fill=ROOM_THEME["trim"])
-        window_spacing = 300
-        first = -(offset % window_spacing) + 150
-        for x in range(first - window_spacing, WIDTH + window_spacing, window_spacing):
-            draw.rectangle([x - 46, 60, x + 46, 170], fill=ROOM_THEME["trim"])
-            draw.rectangle([x - 42, 64, x + 42, 166], fill=ROOM_THEME["window_sky"])
-            rng = random.Random((offset + x) // window_spacing)
-            for building in range(5):
-                left = x - 42 + building * 17
-                draw.rectangle([left, 166 - rng.randint(30, 80), left + 14, 166], fill=ROOM_THEME["window_city"])
-            draw.line([x, 64, x, 166], fill=ROOM_THEME["trim"], width=3)
-            draw.line([x - 42, 115, x + 42, 115], fill=ROOM_THEME["trim"], width=3)
-        lamp_spacing = 300
-        for x in range(-(offset % lamp_spacing) - lamp_spacing, WIDTH + lamp_spacing, lamp_spacing):
-            draw.line([x, HEADER_HEIGHT, x, 44], fill=ROOM_THEME["lamp_cord"], width=1)
-            draw.polygon([(x - 12, 56), (x + 12, 56), (x + 6, 44), (x - 6, 44)], fill=ACCENT)
-            draw.rectangle([x - 4, 56, x + 4, 59], fill=WARNING)
-        draw.rectangle([0, GROUND_Y, WIDTH, HEIGHT], fill=ROOM_THEME["floor"])
-        for y in range(GROUND_Y + 6, HEIGHT, 8):
-            draw.line([0, y, WIDTH, y], fill=ROOM_THEME["plank"])
-        for index, y in enumerate(range(GROUND_Y, HEIGHT, 8)):
-            for x in range(-(offset % 64) + (index % 2) * 32, WIDTH, 64):
-                draw.line([x, y, x, y + 7], fill=ROOM_THEME["plank"])
-        draw.rectangle([0, GROUND_Y - 3, WIDTH, GROUND_Y], fill=ROOM_THEME["trim"])
-        return view
-
-    def _static_strip(self):
-        key = (self.version, THEME_NAME)
-        if getattr(self, "_strip_key", None) != key:
-            strip = Image.new("RGBA", (self.length + WIDTH, HEIGHT))
-            draw = ImageDraw.Draw(strip)
-            Street._draw_exit(strip, draw, EXIT_X)
-            for index, item in enumerate(self.items):
-                if item and item.name not in self.born and item.name not in self.dying:
-                    self._draw_item(strip, draw, item, ROOM_FIRST_X + index * ROOM_SLOT, False, 0)
-            self._strip, self._strip_key = strip, key
-        return self._strip
-
-    def _draw_item(self, view, draw, item, center_x, highlighted, now):
-        if item.kind == "door":
-            Street._draw_door(view, draw, center_x, "folder", highlighted, item.name,
-                              neon=item.category == "project", locked=item.category in ("hidden", "vault"),
-                              label_width_limit=ROOM_SLOT - 14)
-        else:
-            self._draw_object(view, draw, item, center_x, highlighted, now)
-
-    def _effect_sprite(self, item):
-        if item.name not in self._effect_sprites:
-            layer = Image.new("RGBA", (ROOM_SLOT, GROUND_Y + 8))
-            self._draw_item(layer, ImageDraw.Draw(layer), item, ROOM_SLOT / 2, False, 0)
-            top = layer.getbbox()[1]
-            self._effect_sprites[item.name] = layer.crop((0, top, ROOM_SLOT, GROUND_Y + 2))
-        return self._effect_sprites[item.name]
-
-    def _draw_changes(self, view, camera_left, now):
-        for changes, effect, duration in ((self.born, hologram, HOLOGRAM_SECONDS), (self.dying, burn, GONE_SECONDS)):
-            for name, times in list(changes.items()):
-                requested_at, seen_at = times
-                center_x = ROOM_FIRST_X + self.lot_index.get(name, 0) * ROOM_SLOT - camera_left
-                if seen_at is None and 0 <= center_x <= WIDTH:
-                    seen_at = times[1] = now
-                expired = (now - seen_at >= duration) if seen_at else now - requested_at > PENDING_EFFECT_SECONDS
-                if expired or name not in self.lot_index:
-                    if changes is self.dying:
-                        self._forget(name)
-                    else:
-                        del self.born[name]
-                        self.version += 1
-                    continue
-                if seen_at is None:
-                    continue
-                sprite = effect(self._effect_sprite(self.items[self.lot_index[name]]), now - seen_at)
-                view.paste(sprite, (int(center_x - sprite.width / 2), GROUND_Y + 2 - sprite.height), sprite)
-
-    def draw_foreground(self, view, camera_left, target_name, now):
-        if now - self.drawn_at > REPEATED_CHANGE_SECONDS * 2 and None in self.items:
-            self._set_slots([item for item in self.items if item])
-        self.drawn_at = now
-        strip = self._static_strip()
-        left = min(max(0, int(camera_left)), strip.width - WIDTH)
-        view.alpha_composite(strip.crop((left, 0, left + WIDTH, HEIGHT)))
-        if target_name in self.lot_index and target_name not in self.born and target_name not in self.dying:
-            item = self.items[self.lot_index[target_name]]
-            self._draw_item(view, ImageDraw.Draw(view), item, self.lot_x(item.name) - camera_left, True, now)
-        self._draw_changes(view, camera_left, now)
-
-    @staticmethod
-    def _draw_object(view, draw, item, center_x, highlighted, now):
-        sprite = FURNITURE.get(item.category, item.name)
-        left, top = int(center_x - sprite.width / 2), GROUND_Y - sprite.height
-        draw.ellipse([center_x - 40, GROUND_Y - 4, center_x + 40, GROUND_Y + 4], fill=THEME["shadow"])
-        if highlighted:
-            draw.rounded_rectangle([left - 6, top - 6, left + sprite.width + 6, GROUND_Y + 2], radius=6, outline=ACCENT, width=3)
-            arrow_y = top - 34 + int(math.sin(now * 5) * 3)
-            draw.polygon([(center_x - 8, arrow_y), (center_x + 8, arrow_y), (center_x, arrow_y + 10)], fill=ACCENT)
-        view.alpha_composite(sprite, (left, top))
-        Street._draw_plaque(draw, center_x, top - 20 if not highlighted else top - 22, item.name, highlighted,
-                            width_limit=ROOM_SLOT - 14)
-
+ROOM_CTX = RoomContext(
+    world_map=WORLD_MAP, ui=UI, draw_door=Street._draw_door, draw_plaque=Street._draw_plaque,
+    draw_exit=Street._draw_exit, font_plaque=FONT_PLAQUE, theme_getter=lambda: THEME,
+    sky_getter=lambda now: ("day" if THEME["daylight"] else "night", 0) if THEME_FIXED else SKY.state(now),
+    weather_getter=lambda: WEATHER.condition,
+)
 
 rooms = {}
 
 
 def room_at(path):
     if path not in rooms:
-        rooms[path] = Room(path)
+        rooms[path] = Room(path, ctx=ROOM_CTX)
     return rooms[path]
+
+
+def draw_sky_traffic(draw, now):
+    """Distant pixel drones/sky-traffic dots cruising slowly across the mid-skyline."""
+    specs = ((76, 18.0, 1, NEON_CYAN, 0.0), (98, 12.0, -1, NEON_MAGENTA, 137.0), (118, 24.0, 1, WARNING, 290.0))
+    blink = int(now * 3) % 2 == 0
+    for idx, (y, speed, direction, color, offset) in enumerate(specs):
+        span = WIDTH + 40
+        x = int((offset + now * speed * direction) % span) - 20
+        body = (220, 224, 232) if not THEME["daylight"] else (72, 78, 96)
+        draw.rectangle([x - 2, y, x + 2, y + 1], fill=body)
+        if blink or idx == 1:
+            draw.point((x + (2 if direction > 0 else -2), y), fill=color)
+        trail = (x - 4, y) if direction > 0 else (x + 4, y)
+        draw.point(trail, fill=THEME["ground_dash"])
+
+
+def draw_wet_reflections(view, street, camera_left, travel, now):
+    """Subtle wet-asphalt reflection bands under street lamps and glowing lots during rain/thunder."""
+    overlay = ImageDraw.Draw(view, "RGBA")
+    shimmer = int(math.sin(now * 6.0) * 2)
+    spacing = SCENERY.FRONT_POLE_SPACING
+    offset = travel * SCENERY.LAYER_PARALLAX["front"]
+    px = -int(offset) % spacing - spacing // 2
+    lamp_col = THEME["lamp"]
+    while px < WIDTH + spacing:
+        lx = px + 20
+        if -30 < lx < WIDTH + 30:
+            for band, (w_half, alpha) in enumerate(((12, 46), (16, 30), (10, 18))):
+                by = GROUND_Y + 4 + band * 6
+                sx = lx + (shimmer if band % 2 else -shimmer)
+                overlay.rectangle([sx - w_half, by, sx + w_half, by + 2], fill=lamp_col + (alpha,))
+        px += spacing
+    for lot in list(street.lots):
+        cx = screen_x(street, street.lot_x(lot.name), camera_left)
+        if -40 < cx < WIDTH + 40:
+            col = NEON_MAGENTA if lot.kind == "project" else (NEON_CYAN if not THEME["daylight"] else (180, 196, 220))
+            for band, (w_half, alpha) in enumerate(((16, 36), (22, 22))):
+                by = GROUND_Y + 5 + band * 8
+                sx = int(cx) + (shimmer if band == 0 else -shimmer)
+                overlay.rectangle([sx - w_half, by, sx + w_half, by + 2], fill=col + (alpha,))
+
+
+def draw_active_doors(view, draw, place, street_path, camera_left):
+    for (door_street, door_name), state in DOORS.active_doors().items():
+        if door_street != street_path:
+            continue
+        if door_name == "__exit__":
+            world_x = EXIT_X
+        elif door_name in place.lot_index:
+            world_x = place.lot_x(door_name)
+        else:
+            continue
+        dx = screen_x(place, world_x, camera_left)
+        if -60 < dx < WIDTH + 60:
+            draw_animated_door(view, draw, dx, GROUND_Y, state.progress,
+                               style=state.style, light_color=state.light_color, is_exit=state.is_exit)
 
 
 @dataclass
@@ -1187,6 +906,8 @@ class Avatar:
     camera_center: float = None
     camera_travel: float = 0.0
     enter_left: float = -1.0
+    pending_transition: bool = False
+    walk_in_target: float = None
 
     @property
     def indoors(self):
@@ -1200,6 +921,15 @@ class Avatar:
         self.camera_center = None
         self.moving = False
         self.enter_left = -1.0
+        self.pending_transition = False
+        self.walk_in_target = None
+
+    def _approx_camera_left(self):
+        if CAMERA.center is not None:
+            return CAMERA.left
+        if self.camera_center is not None:
+            return int(self.camera_center - WIDTH / 2)
+        return int(self.x - WIDTH / 2)
 
     def distance_to(self, destination_x):
         street = self.place()
@@ -1231,7 +961,7 @@ class Avatar:
         self.camera_travel += shift
         self.camera_center = target
 
-    def walk_toward(self, destination_x, dt):
+    def walk_toward(self, destination_x, dt, emit_dust=False):
         street = self.place()
         delta = self.distance_to(destination_x)
         speed = min(WALK_SPEED_MAX, WALK_SPEED_MIN + abs(delta) * WALK_ACCELERATION_PER_PIXEL)
@@ -1240,7 +970,11 @@ class Avatar:
             self.x = destination_x
             self.moving = False
             return True
-        self.facing = 1 if delta > 0 else -1
+        was_moving, old_facing = self.moving, self.facing
+        new_facing = 1 if delta > 0 else -1
+        if emit_dust and (not was_moving or new_facing != old_facing):
+            JUICE.emit_dust(self.x, GROUND_Y + 4, new_facing)
+        self.facing = new_facing
         self.x += math.copysign(step, delta)
         if street.wraps:
             self.x %= street.length
@@ -1248,18 +982,78 @@ class Avatar:
         self.walk_phase += step * WALK_FRAMES_PER_PIXEL * (WALK_SPEED_MIN / speed) ** 0.5
         return False
 
-    def pass_through(self, door_x, destination, landing_x, now, dt):
-        """Cammina fino a una porta, si gira di spalle per un attimo ed entra nella stanza successiva."""
-        if self.walk_toward(door_x, dt):
+    def _trigger_screen_transition(self, kind, destination, landing_x, now, center_x=WIDTH / 2, center_y=GROUND_Y - 50,
+                                   accent=ACCENT, label="", on_swapped=None):
+        self.pending_transition = True
+        self.moving = False
+
+        def _swap():
+            self.start_transition(destination, landing_x, now)
+            CAMERA.reset()
+            if on_swapped is not None:
+                on_swapped()
+
+        TRANSITIONS.start(
+            kind,
+            center_x=center_x,
+            center_y=center_y,
+            accent=accent,
+            label=label,
+            on_midpoint=_swap,
+        )
+
+    def pass_through(self, door_x, destination, landing_x, now, dt, focused=False, is_exit=False, door_name=None):
+        """Cammina fino a una porta, la apre, entra e attiva la transizione verso la stanza successiva."""
+        style_path = self.street if is_exit else destination
+        style_info = resolve_room_style(style_path, WORLD_MAP)
+        pal = style_info.palette(THEME["daylight"])
+        door_key = (self.street, "__exit__" if is_exit else door_name)
+        if focused and abs(self.distance_to(door_x)) < 52:
+            DOORS.open_door(door_key, style=style_info.door_style, light_color=pal["lamp_glow"], is_exit=is_exit, hold=0.6)
+        if self.walk_toward(door_x, dt, emit_dust=focused):
             if self.enter_left < 0:
                 self.enter_left = ENTER_SECONDS
+                if focused:
+                    DOORS.open_door(door_key, style=style_info.door_style, light_color=pal["lamp_glow"], is_exit=is_exit, hold=0.9)
             self.enter_left -= dt
             if self.enter_left <= 0:
-                self.start_transition(destination, landing_x, now)
+                if focused:
+                    self.enter_left = 0.0
+                    trans_kind = "shutter" if style_info.archetype in ("project", "studio", "vault") else "iris"
+                    door_sx = screen_x(self.place(), door_x, self._approx_camera_left())
+
+                    def _after_swap():
+                        self.facing = 1
+                        if not is_exit:
+                            self.walk_in_target = EXIT_X + 46
+                            DOORS.trigger((destination, "__exit__"), hold=0.45, style=style_info.door_style,
+                                          light_color=pal["lamp_glow"], is_exit=True)
+                        elif door_name:
+                            DOORS.trigger((destination, door_name), hold=0.45, style=style_info.door_style,
+                                          light_color=pal["lamp_glow"], is_exit=False)
+
+                    self._trigger_screen_transition(
+                        trans_kind,
+                        destination,
+                        EXIT_X if not is_exit else landing_x,
+                        now,
+                        center_x=door_sx,
+                        center_y=GROUND_Y - 50,
+                        accent=style_info.accent_color,
+                        on_swapped=_after_swap,
+                    )
+                else:
+                    self.start_transition(destination, landing_x, now)
         else:
             self.enter_left = -1.0
 
-    def update(self, goal, now, dt, goal_is_file=False, at_door=False):
+    def update(self, goal, now, dt, goal_is_file=False, at_door=False, focused=False):
+        if self.pending_transition:
+            if not TRANSITIONS.active:
+                self.pending_transition = False
+            else:
+                self.moving = False
+                return
         if not goal:
             if self.street:
                 self.start_transition((), street_at(()).lot_x(self.street[0]), now)
@@ -1274,26 +1068,70 @@ class Avatar:
             if destination[:depth] == self.street and len(destination) == depth + 1:
                 door_x = self.place().lot_x(destination[-1])
                 if abs(self.distance_to(door_x)) <= TELEPORT_DISTANCE:
-                    self.pass_through(door_x, destination, EXIT_X + 40, now, dt)
+                    self.pass_through(door_x, destination, EXIT_X + 46, now, dt, focused=focused,
+                                      is_exit=False, door_name=destination[-1])
                     return
             elif self.street[:-1] == destination and self.street:
                 if abs(self.distance_to(EXIT_X)) <= TELEPORT_DISTANCE:
-                    exit_x = EXIT_X
-                    parent_door_x = room_at(destination).lot_x(self.street[-1]) if destination else street_at(()).lot_x(self.street[-1])
-                    self.pass_through(exit_x, destination, parent_door_x, now, dt)
+                    parent_name = self.street[-1]
+                    parent_door_x = room_at(destination).lot_x(parent_name) if destination else street_at(()).lot_x(parent_name)
+                    self.pass_through(EXIT_X, destination, parent_door_x, now, dt, focused=focused,
+                                      is_exit=True, door_name=parent_name)
                     return
-            self.start_transition(destination, self.landing_x(destination, target_name), now)
+            landing = self.landing_x(destination, target_name)
+            same_building_multi = (
+                bool(destination)
+                and bool(self.street)
+                and destination[0] == self.street[0]
+                and abs(len(destination) - len(self.street)) >= 2
+            )
+            if focused:
+                dest_style = resolve_room_style(destination, WORLD_MAP) if destination else None
+                if same_building_multi:
+                    self._trigger_screen_transition(
+                        "elevator",
+                        destination,
+                        landing,
+                        now,
+                        accent=dest_style.accent_color if dest_style else ACCENT,
+                        label=f"F{len(self.street)} → F{len(destination)}",
+                    )
+                else:
+                    self._trigger_screen_transition(
+                        "teleport",
+                        destination,
+                        landing,
+                        now,
+                        accent=dest_style.accent_color if dest_style else NEON_CYAN,
+                    )
+            else:
+                self.start_transition(destination, landing, now)
             return
         self.enter_left = -1.0
         place = self.place()
         destination_x = place.lot_x(target_name) - STAND_BESIDE if target_name else ROOM_HOME_X
         if not destination:
             destination_x = place.lot_x(target_name) if target_name else self.x
+        if self.walk_in_target is not None:
+            if destination_x < self.walk_in_target and self.x < self.walk_in_target:
+                if self.walk_toward(self.walk_in_target, dt, emit_dust=focused):
+                    self.walk_in_target = None
+                return
+            if self.x >= self.walk_in_target:
+                self.walk_in_target = None
         distance = self.distance_to(destination_x)
         if abs(distance) > TELEPORT_DISTANCE:
-            self.start_transition(self.street, destination_x - math.copysign(TELEPORT_LANDING, distance), now)
+            landing = destination_x - math.copysign(TELEPORT_LANDING, distance)
+            if place.wraps:
+                landing %= place.length
+            if focused:
+                self._trigger_screen_transition("teleport", self.street, landing, now, accent=NEON_CYAN)
+            else:
+                self.start_transition(self.street, landing, now)
             return
-        self.walk_toward(destination_x, dt)
+        arrived = self.walk_toward(destination_x, dt, emit_dust=focused)
+        if arrived and target_name and self.indoors:
+            self.facing = 1
 
     @staticmethod
     def landing_x(street_path, target_name):
@@ -1315,14 +1153,20 @@ class Session:
     activity: str = ""
     state: str = "idle"
     action: str = ""
+    agent: str = "claude"
+    model: str = ""
+    interaction: str = ""
+    trail: list = field(default_factory=list)
     effects: list = field(default_factory=list)
     updated_at: float = 0.0
     avatar: Avatar = field(default_factory=Avatar)
     helpers: dict = field(default_factory=dict)
     born_at: float = 0.0
+    watch_until: float = 0.0
 
 
 ACTIONS = ("think", "edit", "work")
+INTERACTIONS = ("read", "edit", "search", "shell", "web", "think", "wait", "done", "error", "work")
 SIGNAL_EFFECTS = {"commit": "commit", "push": "push", "tests_ok": "tests_ok", "tests_fail": "smoke"}
 MAX_PENDING_EFFECTS = 6
 HELPER_EVENTS = ("helper_start", "helper_activity", "helper_stop")
@@ -1383,13 +1227,15 @@ def add_effects(session, names):
 def apply_changes(message):
     """File e cartelle nati o cancellati. Al livello della home (la strada) non c'è effetto."""
     now = time.time()
-    session = sessions.get(str(message.get("sid", "default"))[:12])
-    for entry in list(message.get("removed", []))[:MAX_CHANGES_PER_MESSAGE]:
+    session = sessions.get(str(message.get("sid", "default"))[:24])
+    raw_removed = message.get("removed")
+    raw_created = message.get("created")
+    for entry in (raw_removed if isinstance(raw_removed, list) else [])[:MAX_CHANGES_PER_MESSAGE]:
         if isinstance(entry, list) and len(entry) > 1:
             parts = tuple(str(part)[:60] for part in entry)
             room_at(parts[:-1]).remove(parts[-1][:40], now)
             watch(session, parts)
-    for entry in list(message.get("created", []))[:MAX_CHANGES_PER_MESSAGE]:
+    for entry in (raw_created if isinstance(raw_created, list) else [])[:MAX_CHANGES_PER_MESSAGE]:
         if isinstance(entry, list) and len(entry) == 3 and isinstance(entry[0], list) and len(entry[0]) > 1:
             parts, kind, category = tuple(str(part)[:60] for part in entry[0]), str(entry[1]), str(entry[2])[:12]
             room_at(parts[:-1]).create(parts[-1][:40], kind, category, now)
@@ -1400,46 +1246,103 @@ def watch(session, parts):
     """Se succede nella stanza in cui si trova, il protagonista va a mettersi di fianco a guardare."""
     if session is not None and session.avatar.street == parts[:-1]:
         session.goal, session.goal_is_file = parts, True
+        session.watch_until = time.time() + WATCH_SECONDS
+
+
+def _push_signal_toasts(signals, now):
+    for sig in signals:
+        info = toast_for_signal(sig, UI_LANG)
+        if info:
+            label, color = info
+            TOASTS.push(label, color, now=now)
 
 
 def apply_message(message):
-    session_id = str(message.get("sid", "default"))[:12]
+    if not isinstance(message, dict):
+        return
+    session_id = str(message.get("sid", "default"))[:24]
+    now = time.time()
+    event_name = message.get("event") if isinstance(message.get("event"), str) else None
     with sessions_lock:
-        if message.get("event") in HELPER_EVENTS:
+        if event_name in HELPER_EVENTS:
             apply_helper_message(message, session_id)
             return
-        if message.get("event") == "change":
+        if event_name == "change":
             apply_changes(message)
             return
-        if message.get("event") == "signal":
+        if event_name == "signal":
             if session_id in sessions and isinstance(message.get("signals"), list):
-                add_effects(sessions[session_id], [str(name) for name in message["signals"][:4]])
+                sigs = [str(name) for name in message["signals"][:4]]
+                add_effects(sessions[session_id], sigs)
+                _push_signal_toasts(sigs, now)
+                if "tests_fail" in sigs and (_VIEW_STATE["focused_id"] in (None, session_id) or len(sessions) == 1):
+                    CAMERA.trigger_shake(4.0, 0.26)
             return
         if message.get("state") == "end":
             sessions.pop(session_id, None)
             return
         session = sessions.get(session_id)
-        if session is None:
-            session = sessions[session_id] = Session(session_id, born_at=time.time())
+        is_new = session is None
+        if is_new:
+            session = sessions[session_id] = Session(session_id, born_at=now)
+        if "agent" in message and message.get("agent") is not None:
+            session.agent = normalize_agent(message.get("agent"))
+        elif is_new:
+            session.agent = "claude"
+        if "model" in message and message.get("model") is not None:
+            session.model = str(message.get("model", ""))[:18]
         path = message.get("path")
-        if isinstance(path, list):
+        watching = session.watch_until > now and not message.get("file")
+        if isinstance(path, list) and not watching:
             session.goal = tuple(str(part)[:60] for part in path[:12])
-        session.goal_is_file = bool(message.get("file")) and bool(session.goal)
+            session.goal_is_file = bool(message.get("file")) and bool(session.goal)
+        if session.goal:
+            district = session.goal[:1]
+            if not session.trail or session.trail[-1] != district:
+                session.trail = [d for d in session.trail if d != district]
+                session.trail.append(district)
+                if len(session.trail) > 5:
+                    session.trail = session.trail[-5:]
         if session.goal_is_file and isinstance(message.get("room"), list):
             room_at(session.goal[:-1]).set_files(message["room"])
         session.project = str(message.get("project", ""))[:40]
         session.activity = str(message.get("activity", ""))[:70]
         state = message.get("state")
         previous_state = session.state
-        session.state = state if state in STATE_BADGES else "working"
+        session.state = state if isinstance(state, str) and state in STATE_BADGES else "working"
         signals = [str(name) for name in message["signals"][:4]] if isinstance(message.get("signals"), list) else []
-        if session.state == "error" and previous_state != "error":
+        entered_error = session.state == "error" and previous_state != "error"
+        if entered_error:
             signals.append("tests_fail")
         add_effects(session, signals)
+        _push_signal_toasts(signals, now)
+        if is_new:
+            spec = agent_spec(session.agent)
+            join_word = "attivo" if UI_LANG == "it" else "joined"
+            TOASTS.push(f"{spec['tag']} {join_word}", spec["color"], now=now, duration=2.2)
+        if (entered_error or "tests_fail" in signals) and (_VIEW_STATE["focused_id"] in (None, session_id) or len(sessions) == 1):
+            CAMERA.trigger_shake(4.0, 0.26)
         action = message.get("action")
-        if action in ACTIONS:
+        if isinstance(action, str) and action in ACTIONS:
             session.action = action
-        session.updated_at = time.time()
+        raw_interaction = message.get("interaction")
+        if isinstance(raw_interaction, str) and raw_interaction in INTERACTIONS:
+            session.interaction = raw_interaction
+        elif session.state == "error":
+            session.interaction = "error"
+        elif session.state == "waiting":
+            session.interaction = "wait"
+        elif session.state == "done":
+            session.interaction = "done"
+        elif session.state == "idle":
+            session.interaction = ""
+        elif session.action in ("edit", "think"):
+            session.interaction = session.action
+        elif session.goal_is_file and session.state == "working":
+            session.interaction = "read"
+        else:
+            session.interaction = "work" if session.state == "working" else ""
+        session.updated_at = now
 
 
 def listen_for_messages():
@@ -1448,10 +1351,13 @@ def listen_for_messages():
     while True:
         payload, (sender, _) = receiver.recvfrom(4096)
         if sender not in ALLOWED_SENDERS:
+            UDP_STATS["drop"] += 1
             continue
         try:
             apply_message(json.loads(payload.decode("utf-8")))
+            UDP_STATS["ok"] += 1
         except (ValueError, UnicodeDecodeError, AttributeError, TypeError):
+            UDP_STATS["drop"] += 1
             continue
 
 
@@ -1485,11 +1391,12 @@ def camera_for(street, avatar):
 
 
 def pose_sprite(session, avatar, now):
+    sprites = AGENT_BANK.get(session.agent)
     side = "right" if avatar.facing > 0 else "left"
     if session.state == "error" and not avatar.moving:
-        return SPRITES["fallen"], 0
+        return sprites["fallen"], 0
     if avatar.moving:
-        frames = SPRITES[f"walk_{side}"]
+        frames = sprites[f"walk_{side}"]
         return frames[int(avatar.walk_phase) % len(frames)], 0
     bob = int(math.sin(now * 2.5) * 1)
     pose = None
@@ -1501,15 +1408,18 @@ def pose_sprite(session, avatar, now):
         pose = "cheer"
     elif session.state == "working" and session.action == "edit":
         pose, bob = "type", 0
-    frames = SPRITES.get(f"{pose}_{side}") if pose else None
+    frames = sprites.get(f"{pose}_{side}") if pose else None
     if frames:
         return frames[int(now * POSE_FRAMES_PER_SECOND[pose]) % len(frames)], bob
-    return SPRITES[f"stand_{side}"], bob
+    return sprites[f"stand_{side}"], bob
 
 
-def draw_avatar(view, draw, session, avatar_screen_x, now):
+def draw_avatar(view, draw, session, avatar_screen_x, now, show_agent_tag=False):
     avatar = session.avatar
     sprite, bob = pose_sprite(session, avatar, now)
+    if avatar.enter_left >= 0:
+        progress = 1.0 - max(0.0, avatar.enter_left) / ENTER_SECONDS
+        sprite = step_in_clip(sprite, progress)
     if now - session.born_at < HOLOGRAM_SECONDS:
         sprite = hologram(sprite, now - session.born_at)
     left = int(avatar_screen_x - sprite.width / 2)
@@ -1518,15 +1428,23 @@ def draw_avatar(view, draw, session, avatar_screen_x, now):
         draw.ellipse([avatar_screen_x - 22, GROUND_Y + 1, avatar_screen_x + 22, GROUND_Y + 9], fill=THEME["shadow"])
     view.alpha_composite(sprite, (left, top))
     head_x = int(avatar_screen_x)
-    resting = not avatar.moving
+    resting = not avatar.moving and avatar.enter_left < 0
+    has_bubble = False
     if session.state == "waiting" and resting:
         draw_bubble(draw, head_x, top - 10, "!", WARNING, INK_STRONG, now)
+        has_bubble = True
     elif session.state == "done" and resting:
         draw_bubble(draw, head_x, top - 10, "✓", MASCOT, INK_STRONG, now)
+        has_bubble = True
     elif session.state == "error" and resting:
         draw_dizzy_stars(draw, head_x - 10, top + 2, now)
     elif session.state == "working" and session.action == "think" and resting:
         draw_thought(draw, head_x, top, now)
+        has_bubble = True
+    if show_agent_tag and avatar.enter_left < 0:
+        tag_y = top - 38 if has_bubble else top - 2
+        tag_model = "" if show_agent_tag == "compact" else session.model
+        draw_agent_tag(draw, head_x, tag_y, session.agent, tag_model, FONT_PLAQUE, dark=not THEME["daylight"])
 
 
 def draw_thought(draw, center_x, top, now):
@@ -1571,43 +1489,19 @@ def cached_layer(key, size, background, painter):
     return _layer_cache[key]
 
 
-def paint_header(draw, session, others, blink):
-    draw.rectangle([0, 0, WIDTH, HEADER_HEIGHT], fill=THEME["header_bg"])
-    label, background, foreground = STATE_BADGES[session.state]
-    if blink:
-        background, foreground = foreground, background
-    badge_width = draw.textlength(label, font=FONT_TEXT) + 12
-    draw.rounded_rectangle([WIDTH - 8 - badge_width, 4, WIDTH - 8, 20], radius=4, fill=background)
-    draw.text((WIDTH - 2 - badge_width, 6), label, font=FONT_TEXT, fill=foreground)
-    title = fit_text(draw, session.project, FONT_TITLE, 150)
-    draw.text((8, 4), title, font=FONT_TITLE, fill=THEME["header_text"])
-    activity_left = 14 + draw.textlength(title, font=FONT_TITLE)
-    draw.text((activity_left, 6), fit_text(draw, "· " + session.activity, FONT_TEXT, WIDTH - badge_width - activity_left - 20),
-              font=FONT_TEXT, fill=THEME["header_muted"])
-    chip_x = 8
-    for other in others:
-        color = STATE_BADGES[other.state][1]
-        text = fit_text(draw, other.project, FONT_PLAQUE, 90)
-        chip_width = draw.textlength(text, font=FONT_PLAQUE) + 18
-        draw.rounded_rectangle([chip_x, HEADER_HEIGHT + 4, chip_x + chip_width, HEADER_HEIGHT + 18], radius=7, fill=THEME["chip_bg"])
-        draw.ellipse([chip_x + 4, HEADER_HEIGHT + 7, chip_x + 11, HEADER_HEIGHT + 14], fill=color)
-        draw.text((chip_x + 14, HEADER_HEIGHT + 5), text, font=FONT_PLAQUE, fill=THEME["chip_text"])
-        chip_x += chip_width + 6
-
-
 def draw_header(view, session, others, now):
-    blink = session.state == "waiting" and bool(int(now * 2) % 2)
-    key = ("header", session.state, blink, session.project, session.activity, tuple((other.project, other.state) for other in others))
-    layer = cached_layer(key, (WIDTH, HEADER_HEIGHT + 20), (0, 0, 0, 0),
-                         lambda draw: paint_header(draw, session, others, blink))
-    view.alpha_composite(layer, (0, 0))
+    draw_pro_header(view, session, others, THEME, STATE_BADGES, agent_spec,
+                    (FONT_TITLE, FONT_TEXT, FONT_PLAQUE), fit_text, now, cached_layer)
 
 
-def draw_breadcrumb(view, avatar):
-    crumbs = " › ".join((ROOT_LABEL,) + avatar.street) + (f"  · {UI['inside']}" if avatar.indoors else "")
-    layer = cached_layer(("crumb", crumbs), (WIDTH, 16), THEME["crumb"] + (0,),
-                         lambda draw: draw.text((8, 0), fit_text(draw, crumbs, FONT_PLAQUE, WIDTH - 16), font=FONT_PLAQUE, fill=THEME["crumb"]))
-    view.alpha_composite(layer, (0, GROUND_Y + 8))
+def draw_breadcrumb(view, avatar, room_badge=None, active_count=1):
+    draw_pro_footer(view, avatar, ROOT_LABEL, room_badge, active_count, THEME, UI,
+                    FONT_PLAQUE, fit_text, GROUND_Y, cached_layer)
+
+
+def _debug_stats():
+    return {"fps": _PERF["fps"], "ms": _PERF["ms"], "udp_ok": UDP_STATS["ok"],
+            "udp_drop": UDP_STATS["drop"], "cache": len(_layer_cache) + len(_dimmed_cache)}
 
 
 def type_colors(light):
@@ -1627,25 +1521,16 @@ def type_colors(light):
 
 
 TYPE_COLORS = type_colors(THEME["daylight"])
-LEGEND = [("progetto", "project"), ("galleria", "gallery"), ("biblioteca", "library"), ("musica", "music"),
-          ("cinema", "cinema"), ("mercato", "market"), ("3D", "studio"), ("cassaforte", "vault")]
+LEGEND = (
+    [("progetto", "project"), ("galleria", "gallery"), ("biblioteca", "library"), ("musica", "music"),
+     ("cinema", "cinema"), ("mercato", "market"), ("3D", "studio"), ("cassaforte", "vault")]
+    if UI_LANG == "it" else
+    [("project", "project"), ("gallery", "gallery"), ("library", "library"), ("music", "music"),
+     ("cinema", "cinema"), ("market", "market"), ("3D", "studio"), ("vault", "vault")]
+)
 IDLE_AFTER_SECONDS = 90
 IDLE_CYCLE_SECONDS = 60
 IDLE_MAP_SECONDS = 40
-
-
-def lot_color_key(lot_or_node):
-    if isinstance(lot_or_node, dict):
-        kind, building_type = lot_or_node.get("k", "folder"), lot_or_node.get("t")
-    else:
-        kind, building_type = lot_or_node.kind, lot_or_node.building_type
-    if kind in ("project", "vault", "warehouse", "hidden"):
-        return kind
-    return building_type or "folder"
-
-
-def shade(color, factor):
-    return tuple(int(channel * factor) for channel in color)
 
 
 def city_style(theme, colors):
@@ -1694,49 +1579,167 @@ def refresh_map(now):
             room.rebuild_from_map()
 
 
+def _build_map_agents(active_sessions, now):
+    payload = []
+    for item in active_sessions:
+        spec = agent_spec(item.agent)
+        path = item.avatar.street or item.goal
+        is_active = item.state in ("working", "waiting") or (now - item.updated_at <= IDLE_AFTER_SECONDS)
+        payload.append({
+            "id": item.session_id,
+            "path": path,
+            "tag": spec["tag"],
+            "color": spec["color"],
+            "label": item.project or spec["label"],
+            "active": is_active,
+            "trail": list(item.trail),
+        })
+    return payload
+
+
+def _maybe_emit_greetings(session, others, now):
+    avatar = session.avatar
+    for other in others:
+        if other.state not in ("working", "waiting") or other.avatar.street != avatar.street or other.agent == session.agent:
+            continue
+        delta = avatar.distance_to(other.avatar.x)
+        if abs(delta) < 48:
+            pair = tuple(sorted((session.session_id, other.session_id)))
+            if now - _GREETING_COOLDOWNS.get(pair, -999.0) >= 8.0:
+                _GREETING_COOLDOWNS[pair] = now
+                JUICE.emit_greeting(avatar.x + delta * 0.5, GROUND_Y - 68, agent_spec(other.agent)["color"])
+
+
 def render_scene(now, dt):
     refresh_map(now)
+    TRANSITIONS.update(dt)
+    DOORS.update(dt)
+    JUICE.update(dt)
+
     with sessions_lock:
         for session_id in [key for key, value in sessions.items() if now - value.updated_at > SESSION_FORGET_SECONDS]:
             del sessions[session_id]
         active = list(sessions.values())
-        for session in active:
-            session.avatar.update(session.goal, now, dt, session.goal_is_file)
         session = focused_session(active)
+        for item in active:
+            item.avatar.update(item.goal, now, dt, item.goal_is_file, focused=(item is session))
         others = [other for other in active if other is not session]
         helper_snapshot = list(session.helpers.values()) if session else []
         effect_snapshot = live_effects(session.effects, now) if session else []
+        map_agents = _build_map_agents(active, now)
+
     resting = session is None or everyone_resting(active, now)
     if resting:
         update_idle_goal(now)
-        idle_session.avatar.update(idle_session.goal, now, dt, at_door=True)
+        idle_session.avatar.update(idle_session.goal, now, dt, at_door=True, focused=False)
         if idle_view(now) == "map":
-            view = CITY_VIEW.render_flat(idle_session.avatar.street, now)
-            draw_map_header(ImageDraw.Draw(view), now)
-            return view.convert("RGB")
+            view, mode = CITY_VIEW.render_idle(idle_session.avatar.street, now, agents=map_agents)
+            if (_VIEW_STATE["mode"] == "street" or (_VIEW_STATE["map_submode"] not in (None, mode))) and not TRANSITIONS.active:
+                TRANSITIONS.start("focus", accent=ACCENT)
+            _VIEW_STATE.update({"mode": "map", "map_submode": mode, "focused_id": None, "focused_agent": None})
+            hottest = CITY_VIEW.city.hottest_district().node.name if (CITY_VIEW.city and CITY_VIEW.city.hottest_district()) else ROOT_LABEL
+            district_name = idle_session.avatar.street[0] if idle_session.avatar.street else hottest
+            if UI_LANG == "it":
+                title = "MAPPA DELLA HOME" if mode == "flat" else f"ISOMETRICA · {district_name}"
+                subtitle = "· vecchia ◂ fiume ▸ nuova" if mode == "flat" else ""
+            else:
+                title = "HOME CITY MAP" if mode == "flat" else f"ISOMETRIC · {district_name}"
+                subtitle = "· old ◂ river ▸ new" if mode == "flat" else ""
+            map_draw = ImageDraw.Draw(view)
+            draw_map_header(map_draw, now, title=title, subtitle=subtitle)
+            TOASTS.draw(map_draw, WIDTH, HEADER_HEIGHT, FONT_PLAQUE, now=now)
+            if DEBUG_OVERLAY:
+                draw_debug_overlay(map_draw, WIDTH, HEIGHT, _debug_stats(), FONT_PLAQUE)
+            frame = TRANSITIONS.apply(view) if TRANSITIONS.active else view
+            return frame.convert("RGB")
         session = idle_session
+
+    if _VIEW_STATE["mode"] == "map" and not TRANSITIONS.active:
+        TRANSITIONS.start("focus", accent=agent_spec(session.agent)["color"])
+    elif (not resting and _VIEW_STATE["focused_id"] not in (None, session.session_id)
+          and _VIEW_STATE["focused_agent"] != session.agent and not TRANSITIONS.active):
+        spec = agent_spec(session.agent)
+        TRANSITIONS.start("focus", accent=spec["color"],
+                          label=f"{spec['tag']} · {session.project}" if session.project else spec["label"])
+    _VIEW_STATE.update({"mode": "street", "map_submode": None,
+                        "focused_id": None if resting else session.session_id,
+                        "focused_agent": None if resting else session.agent})
 
     avatar = session.avatar
     place = avatar.place()
-    camera_left = camera_for(place, avatar)
-    view = place.backdrop(camera_left) if avatar.indoors else SCENERY.backdrop(avatar.street, avatar.camera_travel)
+    owner = (session.session_id, avatar.street)
+    snap_camera = _VIEW_STATE["camera_owner"] != owner
+    if snap_camera:
+        _VIEW_STATE["camera_owner"] = owner
+        CAMERA.reset()
+    camera_left = CAMERA.update(avatar.x, avatar.facing, avatar.moving, place.length, place.wraps, dt, snap=snap_camera)
+    avatar.camera_center = CAMERA.center
+    avatar.camera_travel = CAMERA.travel
+
+    if avatar.indoors:
+        ROOM_CTX.flash_strength = WEATHER_FX.flash_strength(now) if WEATHER.condition == "thunder" else 0.0
+        view = place.backdrop(camera_left, now=now)
+    else:
+        view = SCENERY.backdrop(avatar.street, avatar.camera_travel)
+        if not resting:
+            draw_sky_traffic(ImageDraw.Draw(view), now)
+
     depth = len(avatar.street)
     target_name = session.goal[depth] if session.goal[:depth] == avatar.street and len(session.goal) > depth else None
-    place.draw_foreground(view, camera_left, target_name, now)
-    draw = ImageDraw.Draw(view)
-    if CAST is not None and session is not idle_session:
-        CAST.update(session.session_id, helper_snapshot, avatar, place, now, dt)
-        crowd = CAST.entries(avatar, place) + PASSERS.entries(others, avatar, now)
-        CROWD.draw(view, draw, crowd, avatar, SPRITES["stand_right"].width, place, camera_left, screen_x, THEME["shadow"], dt)
     avatar_x = screen_x(place, avatar.x, camera_left)
-    draw_avatar(view, draw, session, avatar_x, now)
+
+    if avatar.indoors:
+        active_interaction = (
+            session.interaction
+            if (session is not idle_session and not avatar.moving and avatar.enter_left < 0)
+            else None
+        )
+        place.draw_foreground(view, camera_left, target_name, now, interaction=active_interaction, avatar_x=avatar_x)
+    else:
+        place.draw_foreground(view, camera_left, target_name, now)
+        if WEATHER.condition in ("rain", "thunder"):
+            draw_wet_reflections(view, place, camera_left, avatar.camera_travel, now)
+
+    draw = ImageDraw.Draw(view)
+    draw_active_doors(view, draw, place, avatar.street, camera_left)
+
+    passer_entries = []
+    if CAST is not None and session is not idle_session:
+        CAST.update(session.session_id, helper_snapshot, avatar, place, now, dt,
+                    on_spawn=lambda ax, cx, gy, col: JUICE.emit_briefing_spark(ax, cx, gy - 42, col))
+        passer_entries = PASSERS.entries(others, avatar, now)
+        crowd = CAST.entries(avatar, place) + passer_entries
+        compact_tags = len(passer_entries) >= 2
+        tag_drawer = (
+            (lambda d, cx, ty, ag, mod, cmp=compact_tags: draw_agent_tag(d, cx, ty, ag, "" if cmp else mod, FONT_PLAQUE, dark=not THEME["daylight"]))
+            if passer_entries else None
+        )
+        CROWD.draw(view, draw, crowd, avatar, AGENT_BANK.get(session.agent)["stand_right"].width,
+                   place, camera_left, screen_x, THEME["shadow"], dt, tag_drawer=tag_drawer)
+        _maybe_emit_greetings(session, others, now)
+
+    tag_mode = "compact" if len(passer_entries) >= 2 else bool(passer_entries)
+    draw_avatar(view, draw, session, avatar_x, now, show_agent_tag=tag_mode)
+    JUICE.draw(draw, camera_left, place, screen_x)
     draw_effects(draw, effect_snapshot, avatar_x, GROUND_Y + 6 - SPRITES["stand_right"].height, GROUND_Y + 6, now)
+
     if not avatar.indoors:
         SCENERY.foreground(draw, avatar.camera_travel)
         view = WEATHER_FX.draw(view, WEATHER.condition, THEME["daylight"], now)
-        draw = ImageDraw.Draw(view)
+
+    if CAMERA.shaking:
+        view = CAMERA.apply_shake(view)
+
     draw_header(view, session, others, now)
-    draw_breadcrumb(view, avatar)
+    room_badge = f"{place.style_info.floor_label} · {place.style_info.badge}" if avatar.indoors else None
+    draw_breadcrumb(view, avatar, room_badge=room_badge, active_count=len(active))
+    hud_draw = ImageDraw.Draw(view)
+    TOASTS.draw(hud_draw, WIDTH, HEADER_HEIGHT, FONT_PLAQUE, now=now)
+    if DEBUG_OVERLAY:
+        draw_debug_overlay(hud_draw, WIDTH, HEIGHT, _debug_stats(), FONT_PLAQUE)
+
+    if TRANSITIONS.active:
+        view = TRANSITIONS.apply(view)
 
     return view.convert("RGB")
 
@@ -1765,7 +1768,7 @@ def activate_theme(name):
     _dimmed_cache.clear()
     _layer_cache.clear()
     for room in rooms.values():
-        room._backdrop_key = None
+        room.invalidate()
     CITY_VIEW.set_style(bundle["style"])
 
 
@@ -1793,6 +1796,7 @@ def twilight_tint(step):
 
 
 def render(now, dt):
+    started = time.perf_counter()
     step = 0
     if not THEME_FIXED:
         period, step = SKY.state(now)
@@ -1800,49 +1804,29 @@ def render(now, dt):
         if wanted != THEME_NAME:
             activate_theme(wanted)
     frame = render_scene(now, dt)
-    return ImageChops.multiply(frame, twilight_tint(step)) if step else frame
-
-
-class FramebufferWriter:
-    def __init__(self, path):
-        self.descriptor = os.open(path, os.O_RDWR)
-        self.bits_per_pixel = int(Path(f"/sys/class/graphics/{Path(path).name}/bits_per_pixel").read_text())
-        self.previous = None
-
-    def encode(self, image):
-        pixels = np.asarray(image, dtype=np.uint8)
-        if self.bits_per_pixel == 16:
-            red, green, blue = (pixels[..., channel].astype(np.uint16) for channel in range(3))
-            return ((red >> 3) << 11) | ((green >> 2) << 5) | (blue >> 3)
-        return np.asarray(image.convert("RGBA").tobytes("raw", "BGRA"), dtype=np.uint8).reshape(HEIGHT, WIDTH * 4)
-
-    def show(self, image):
-        frame = self.encode(image)
-        row_bytes = frame[0].nbytes
-        if self.previous is None:
-            os.pwrite(self.descriptor, frame.tobytes(), 0)
-        else:
-            changed = np.flatnonzero(np.any(frame != self.previous, axis=1))
-            if changed.size:
-                breaks = np.flatnonzero(np.diff(changed) > 1)
-                starts = np.concatenate(([changed[0]], changed[breaks + 1]))
-                ends = np.concatenate((changed[breaks], [changed[-1]])) + 1
-                for start, end in zip(starts, ends):
-                    os.pwrite(self.descriptor, frame[start:end].tobytes(), int(start) * row_bytes)
-        self.previous = frame
+    out = ImageChops.multiply(frame, twilight_tint(step)) if step else frame
+    elapsed_ms = (time.perf_counter() - started) * 1000.0
+    _PERF["ms"] = elapsed_ms if _PERF["ms"] == 0.0 else (_PERF["ms"] * 0.85 + elapsed_ms * 0.15)
+    if dt > 0:
+        inst_fps = min(60.0, 1.0 / dt)
+        _PERF["fps"] = _PERF["fps"] * 0.85 + inst_fps * 0.15
+    return out
 
 
 def main():
     WEATHER.start()
     threading.Thread(target=listen_for_messages, daemon=True).start()
     frame_seconds = 1 / FRAMES_PER_SECOND
-    writer = FramebufferWriter(FRAMEBUFFER)
+    writer = create_writer(fb_path=FRAMEBUFFER, width=WIDTH, height=HEIGHT)
     previous = time.time()
-    while True:
-        now = time.time()
-        writer.show(render(now, min(now - previous, 0.2)))
-        previous = now
-        time.sleep(max(0.0, frame_seconds - (time.time() - now)))
+    try:
+        while True:
+            now = time.time()
+            writer.show(render(now, min(now - previous, 0.2)))
+            previous = now
+            time.sleep(max(0.0, frame_seconds - (time.time() - now)))
+    finally:
+        writer.close()
 
 
 if __name__ == "__main__":
